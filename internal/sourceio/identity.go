@@ -8,7 +8,8 @@ import (
 	sessionio "github.com/nikitatsym/agent-session-io"
 )
 
-// Owns reports whether occurrence is a file under root of the given source.
+// Owns reports whether occurrence has a file locator with the given root and the
+// given source and harness. It does not check the file's path.
 func Owns(occurrence sessionio.SourceOccurrence, sourceID sessionio.SourceID, harness sessionio.Harness, root string) bool {
 	file := occurrence.Locator.File
 	return occurrence.SourceID == sourceID && occurrence.Harness == harness && file != nil && file.Root == root
