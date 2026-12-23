@@ -4,7 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+
+	sessionio "github.com/nikitatsym/agent-session-io"
 )
+
+// Owns reports whether occurrence is a file under root of the given source.
+func Owns(occurrence sessionio.SourceOccurrence, sourceID sessionio.SourceID, harness sessionio.Harness, root string) bool {
+	file := occurrence.Locator.File
+	return occurrence.SourceID == sourceID && occurrence.Harness == harness && file != nil && file.Root == root
+}
 
 // DerivedID frames identity inputs identically across source adapters.
 func DerivedID(kind string, values ...string) string {

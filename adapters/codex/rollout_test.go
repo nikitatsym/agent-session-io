@@ -141,11 +141,18 @@ func assertMarker(t *testing.T, item sessionio.ReadItem, name, state string) {
 	}
 }
 
+func readRollout(t *testing.T, data string) []sessionio.ReadItem {
+	t.Helper()
+	home := t.TempDir()
+	writeRollout(t, home, false, "rollout-2026-07-24T10-00-00-10000000-0000-4000-8000-000000000099.jsonl", []byte(data))
+	adapter := newFixtureAdapter(t, home)
+	return collectReadItems(t, adapter, collectSessions(t, adapter)[0])
+}
+
 func TestCompletionResultsRespectPairCardinality(t *testing.T) {
 	for _, subtype := range []string{"CommandExecution", "FileChange", "McpToolCall", "Extension"} {
 		for _, direct := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/direct=%t", subtype, direct), func(t *testing.T) {
-				home := t.TempDir()
 				item := `{"type":"` + subtype + `","kind":"web.search","id":"shared","status":"completed","result":{"isError":false}}`
 				completion := `{"type":"event_msg","payload":{"type":"item_completed","item":` + item + `}}`
 				if direct {
@@ -154,9 +161,7 @@ func TestCompletionResultsRespectPairCardinality(t *testing.T) {
 				data := `{"id":"10000000-0000-4000-8000-000000000099","type":"session_meta"}` + "\n" +
 					`{"type":"function_call","call_id":"shared","name":"example","arguments":"{}"}` + "\n" +
 					`{"type":"function_call_output","call_id":"shared","output":"example"}` + "\n" + completion + "\n"
-				writeRollout(t, home, false, "rollout-2026-07-24T10-00-00-10000000-0000-4000-8000-000000000099.jsonl", []byte(data))
-				adapter := newFixtureAdapter(t, home)
-				for _, item := range collectReadItems(t, adapter, collectSessions(t, adapter)[0]) {
+				for _, item := range readRollout(t, data) {
 					if len(item.Relations) != 0 {
 						t.Fatalf("duplicate result guessed a pair: %#v", item.Relations)
 					}
@@ -167,13 +172,9 @@ func TestCompletionResultsRespectPairCardinality(t *testing.T) {
 }
 
 func TestThreadUsagePreservesAbsentCounters(t *testing.T) {
-	home := t.TempDir()
 	data := `{"id":"10000000-0000-4000-8000-000000000099","type":"session_meta"}` + "\n" +
 		`{"type":"token_usage_record","payload":{"thread_token_usage":{"cache_write_input_tokens":0}}}` + "\n"
-	writeRollout(t, home, false, "rollout-2026-07-24T10-00-00-10000000-0000-4000-8000-000000000099.jsonl", []byte(data))
-	adapter := newFixtureAdapter(t, home)
-	items := collectReadItems(t, adapter, collectSessions(t, adapter)[0])
-	usage := items[1].Events[0].Usage
+	usage := readRollout(t, data)[1].Events[0].Usage
 	zero := int64(0)
 	if !reflect.DeepEqual(usage, &sessionio.UsageEvent{CacheWriteTokens: &zero}) {
 		t.Fatalf("absent counters became zero = %#v", usage)
@@ -181,15 +182,12 @@ func TestThreadUsagePreservesAbsentCounters(t *testing.T) {
 }
 
 func TestFutureItemShapesRemainNativeUnknown(t *testing.T) {
-	home := t.TempDir()
 	data := `{"id":"10000000-0000-4000-8000-000000000099","type":"session_meta"}` + "\n" +
 		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FutureItem","content":1,"raw_content":1,"status":1,"result":1}}}` + "\n" +
 		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Extension","kind":"future.extension","content":1,"status":1,"result":1}}}` + "\n" +
 		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"FutureBlock","text":{"native":1}}]}}}` + "\n" +
 		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","raw_content":[""],"summary_text":[""]}}}` + "\n"
-	writeRollout(t, home, false, "rollout-2026-07-24T10-00-00-10000000-0000-4000-8000-000000000099.jsonl", []byte(data))
-	adapter := newFixtureAdapter(t, home)
-	items := collectReadItems(t, adapter, collectSessions(t, adapter)[0])
+	items := readRollout(t, data)
 	for index, subtype := range []string{"item_completed.FutureItem", "item_completed.Extension.future.extension"} {
 		item := items[index+1]
 		if item.Events[0].Unknown == nil || item.Events[0].Unknown.NativeType != subtype ||

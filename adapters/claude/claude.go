@@ -807,7 +807,7 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 
 func (adapter *Adapter) occurrenceFromSession(session sessionio.SessionRef) (occurrence, error) {
 	locator := session.Occurrence.Locator
-	if session.Occurrence.SourceID != adapter.sourceID || session.Occurrence.Harness != sessionio.HarnessClaude || locator.File == nil || locator.File.Root != adapter.configDir {
+	if !sourceio.Owns(session.Occurrence, adapter.sourceID, sessionio.HarnessClaude, adapter.configDir) {
 		return occurrence{}, adapter.error("read", string(session.ID), &locator, errors.New("session does not belong to this Claude config directory"))
 	}
 	discovery, err := adapter.discover()

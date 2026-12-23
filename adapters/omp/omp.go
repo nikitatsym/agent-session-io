@@ -431,7 +431,7 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 		return nil, err
 	}
 	locator := session.Occurrence.Locator
-	if locator.File == nil || locator.File.Root != adapter.root || session.Occurrence.SourceID != adapter.sourceID || session.Occurrence.Harness != sessionio.HarnessOMP {
+	if !sourceio.Owns(session.Occurrence, adapter.sourceID, sessionio.HarnessOMP, adapter.root) {
 		return nil, adapter.readerError("read", session.ID, locator, errors.New("session does not belong to this OMP source"))
 	}
 	index := sort.SearchStrings(paths, locator.File.Path)

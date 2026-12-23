@@ -618,7 +618,7 @@ func tailMode(active bool) sourceio.TailMode {
 
 func (adapter *Adapter) occurrenceFromSession(session sessionio.SessionRef) (occurrence, error) {
 	locator := session.Occurrence.Locator
-	if session.Occurrence.SourceID != adapter.sourceID || session.Occurrence.Harness != sessionio.HarnessCodex || session.Occurrence.Locator.File == nil || session.Occurrence.Locator.File.Root != adapter.home {
+	if !sourceio.Owns(session.Occurrence, adapter.sourceID, sessionio.HarnessCodex, adapter.home) {
 		return occurrence{}, adapter.error("read", string(session.ID), &locator, errors.New("session does not belong to this Codex home"))
 	}
 	relative := filepath.ToSlash(session.Occurrence.Locator.File.Path)
