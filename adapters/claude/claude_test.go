@@ -465,13 +465,13 @@ func TestSymlinkAndWorkflowJournalAreNotCanonical(t *testing.T) {
 	id := "11111111-1111-4111-8111-111111111120"
 	writeJSONL(t, filepath.Join(project, id+".jsonl"), `{"type":"user","sessionId":"`+id+`","message":{"role":"user","content":"ok"}}`)
 	if err := os.Symlink(filepath.Join(project, id+".jsonl"), filepath.Join(project, "22222222-2222-4222-8222-222222222222.jsonl")); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
+		t.Fatal(err)
 	}
 	journal := filepath.Join(project, id, "subagents", "workflows", "flow", "journal.jsonl")
 	writeJSONL(t, journal, `{"not":"canonical"}`)
 	symlinkedSession := "33333333-3333-4333-8333-333333333333"
 	if err := os.Symlink(filepath.Join(project, id), filepath.Join(project, symlinkedSession)); err != nil {
-		t.Skipf("directory symlinks unavailable: %v", err)
+		t.Fatal(err)
 	}
 	adapter, err := New(Config{ConfigDir: home, MaxRecordBytes: DefaultMaxRecordBytes})
 	if err != nil {
@@ -589,16 +589,17 @@ func TestSidecarAndExternalPayloadBoundaries(t *testing.T) {
 	if err := os.Remove(metaPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(path, metaPath); err == nil {
-		_, err := adapter.Sessions(context.Background(), sessionio.SessionRequest{})
-		var readerError *sessionio.ReaderError
-		if err == nil {
-			t.Fatal("symlink sidecar accepted")
-		}
-		if !errors.As(err, &readerError) || readerError.Locator == nil ||
-			readerError.Locator.File == nil || readerError.Locator.File.Path != relativeMetaPath {
-			t.Fatalf("symlink sidecar error = %#v", err)
-		}
+	if err := os.Symlink(path, metaPath); err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.Sessions(context.Background(), sessionio.SessionRequest{})
+	var readerError *sessionio.ReaderError
+	if err == nil {
+		t.Fatal("symlink sidecar accepted")
+	}
+	if !errors.As(err, &readerError) || readerError.Locator == nil ||
+		readerError.Locator.File == nil || readerError.Locator.File.Path != relativeMetaPath {
+		t.Fatalf("symlink sidecar error = %#v", err)
 	}
 }
 
