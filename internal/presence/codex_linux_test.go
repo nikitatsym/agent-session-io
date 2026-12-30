@@ -17,7 +17,7 @@ func TestCodexReportsPSFailureAtEachRecheck(t *testing.T) {
 	home := t.TempDir()
 	session := fixtureCodexFileSession(home)
 	rollout := filepath.Join(home, "sessions", "one.jsonl")
-	pid := startProcessNamedCodex(t)
+	pid := startProgram(t, filepath.Join(t.TempDir(), "codex"))
 
 	for _, test := range []struct {
 		name   string
@@ -70,7 +70,7 @@ echo '%d %d Sat Jul 25 10:11:12 2026 codex'
 }
 
 // A successful /proc/<pid>/exe lookup overrides the name from ps.
-func startProcessNamedCodex(t *testing.T) int {
+func startProgram(t *testing.T, path string, open ...*os.File) int {
 	t.Helper()
 	sleep, err := exec.LookPath("sleep")
 	if err != nil {
@@ -80,7 +80,8 @@ func startProcessNamedCodex(t *testing.T) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(filepath.Join(t.TempDir(), "codex"), "60")
+	command := exec.Command(path, "60")
+	command.ExtraFiles = open
 	// Multi-call binaries select sleep by argv[0].
 	command.Args[0] = "sleep"
 	writeExecutable(t, command.Path, string(program))

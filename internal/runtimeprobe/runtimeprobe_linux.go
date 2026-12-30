@@ -44,5 +44,31 @@ func platformRefineProcess(process Process) (Process, error) {
 }
 
 func platformReadExecutable(pid uint64) (string, error) {
-	return os.Readlink(filepath.Join("/proc", strconv.FormatUint(pid, 10), "exe"))
+	directory := filepath.Join("/proc", strconv.FormatUint(pid, 10))
+	link := filepath.Join(directory, "exe")
+	path, err := os.Readlink(link)
+	if err != nil {
+		return "", err
+	}
+	original, marked := strings.CutSuffix(path, " (deleted)")
+	if !marked {
+		return path, nil
+	}
+	// A container's executable may be visible only under the process's own root.
+	named, err := os.Lstat(filepath.Join(directory, "root", path))
+	if errors.Is(err, os.ErrNotExist) {
+		return original, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	running, err := os.Stat(link)
+	if err != nil {
+		return "", err
+	}
+	// If the name still refers to the running file, " (deleted)" is literal.
+	if os.SameFile(named, running) {
+		return path, nil
+	}
+	return original, nil
 }
