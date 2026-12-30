@@ -94,9 +94,15 @@ func newRoot(info buildinfo.Info, options rootOptions) *cobra.Command {
 		}
 		return registry, store, nil
 	}
+	// Cobra's completion callback has no error return.
+	var completionErr error
+	endCompletion := func(err error) { completionErr = err }
 	// The listing cache is written after the command succeeded, so a failed
 	// run never retains what it could not finish listing.
 	root.PersistentPostRunE = func(cmd *cobra.Command, _ []string) error {
+		if completionErr != nil {
+			return completionErr
+		}
 		for _, store := range caches {
 			store.Flush()
 			if err := writeCacheDiagnostics(cmd.ErrOrStderr(), store); err != nil {
@@ -113,8 +119,8 @@ func newRoot(info buildinfo.Info, options rootOptions) *cobra.Command {
 			options.newPresenceProviders,
 			options.now,
 		),
-		newShowCommand(newRegistry),
-		newExportCommand(info, newRegistry),
+		newShowCommand(newRegistry, endCompletion),
+		newExportCommand(info, newRegistry, endCompletion),
 		newCatalogCommand(&configPath),
 		newScanCommand(&configPath, newRegistry),
 		newSearchCommand(&configPath, newRegistry),
@@ -124,6 +130,13 @@ func newRoot(info buildinfo.Info, options rootOptions) *cobra.Command {
 	)
 	root.InitDefaultCompletionCmd()
 	completionCommand := mustDirectChild(root, "completion")
+	mustDirectChild(completionCommand, "powershell").RunE = func(cmd *cobra.Command, _ []string) error {
+		noDescriptions, err := cmd.Flags().GetBool("no-descriptions")
+		if err != nil {
+			return err
+		}
+		return completion.WritePowerShell(cmd.OutOrStdout(), cmd.Root(), !noDescriptions)
+	}
 	completionCommand.AddCommand(newCompletionInstallCommand(
 		options.completionEnvironment,
 	))

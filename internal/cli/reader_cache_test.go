@@ -40,16 +40,26 @@ func newReadableListingFixture(t *testing.T) *listingFixture {
 	t.Helper()
 	root := t.TempDir()
 	codexHome := filepath.Join(root, "codex")
+	writeReadableRollout(t, codexHome, "c0000000-0000-4000-8000-000000000001")
+	claudeDir := filepath.Join(root, "claude")
+	if err := os.MkdirAll(filepath.Join(claudeDir, "projects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return newListingFixtureOver(t, codexHome, claudeDir)
+}
+
+func writeReadableRollout(t *testing.T, codexHome string, id string) string {
+	t.Helper()
 	rollout := filepath.Join(
 		codexHome, "sessions", "2026", "07", "28",
-		"rollout-2026-07-28T09-00-00-c0000000-0000-4000-8000-000000000001.jsonl",
+		"rollout-2026-07-28T09-00-00-"+id+".jsonl",
 	)
 	if err := os.MkdirAll(filepath.Dir(rollout), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	records := strings.Join([]string{
 		`{"timestamp":"2026-07-28T09:00:00Z","type":"session_meta","payload":` +
-			`{"id":"c0000000-0000-4000-8000-000000000001",` +
+			`{"id":"` + id + `",` +
 			`"timestamp":"2026-07-28T08:59:00Z","cwd":"/workspace","model_provider":"openai"}}`,
 		`{"timestamp":"2026-07-28T09:00:05Z","type":"response_item","payload":` +
 			`{"type":"message","role":"user","content":` +
@@ -58,11 +68,7 @@ func newReadableListingFixture(t *testing.T) *listingFixture {
 	if err := os.WriteFile(rollout, []byte(records), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	claudeDir := filepath.Join(root, "claude")
-	if err := os.MkdirAll(filepath.Join(claudeDir, "projects"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return newListingFixtureOver(t, codexHome, claudeDir)
+	return rollout
 }
 
 func newListingFixtureOver(
@@ -100,6 +106,14 @@ func runRootCommand(
 	configPath string,
 	arguments ...string,
 ) (string, string, error) {
+	return runRootCommandContext(context.Background(), configPath, arguments...)
+}
+
+func runRootCommandContext(
+	ctx context.Context,
+	configPath string,
+	arguments ...string,
+) (string, string, error) {
 	root := newRoot(buildinfo.Info{Version: "0.0.0-test"}, rootOptions{
 		newRegistry:          newDefaultRegistry,
 		newPresenceProviders: newDefaultPresenceProviders,
@@ -109,7 +123,7 @@ func runRootCommand(
 	root.SetOut(&output)
 	root.SetErr(&diagnostic)
 	root.SetArgs(append([]string{"--config", configPath}, arguments...))
-	err := root.ExecuteContext(context.Background())
+	err := root.ExecuteContext(ctx)
 	return output.String(), diagnostic.String(), err
 }
 
@@ -225,6 +239,56 @@ func TestSelectorsAndCompletionUseTheCachedListing(t *testing.T) {
 		t.Fatalf("completion differs warm\ncold: %s\nwarm: %s",
 			coldCompletions, warmCompletions)
 	}
+}
+
+func TestCompletionReportsBrokenRolloutAndPreservesCache(t *testing.T) {
+	root := t.TempDir()
+	codexHome := filepath.Join(root, "codex")
+	writeReadableRollout(t, codexHome, "c0000000-0000-4000-8000-000000000001")
+	broken := writeReadableRollout(t, codexHome, "c0000000-0000-4000-8000-000000000002")
+	fixture := newListingFixtureOver(t, codexHome, filepath.Join(root, "claude"))
+	fixture.run("list")
+	retained := fixture.cacheContents()
+	if err := os.WriteFile(broken, []byte("not a rollout\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, command := range []string{"show", "export"} {
+		output, _, err := runRootCommand(fixture.configPath, "__complete", command, "")
+		if ExitCode(err) != exitRuntime || !strings.Contains(err.Error(), filepath.Base(broken)) {
+			t.Errorf("%s completion error = %v, want the broken rollout", command, err)
+		}
+		if output != ":4\n" {
+			t.Errorf("%s completion stdout = %q, want no suggestions and no files", command, output)
+		}
+		if after := fixture.cacheContents(); after != retained {
+			t.Errorf("%s completion changed the cache\nbefore: %s\nafter: %s", command, retained, after)
+		}
+	}
+}
+
+func TestCompletionRejectsInvalidConfig(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(configPath, []byte("schema = \"unknown\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, _, err := runRootCommand(configPath, "__complete", "show", "")
+	if ExitCode(err) != exitInvalid || output != ":4\n" {
+		t.Fatalf("stdout = %q, error = %v", output, err)
+	}
+}
+
+func (fixture *listingFixture) cacheContents() string {
+	fixture.t.Helper()
+	var contents strings.Builder
+	for _, path := range fixture.cacheFiles() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			fixture.t.Fatal(err)
+		}
+		fmt.Fprintf(&contents, "%s\n%s", filepath.Base(path), data)
+	}
+	return contents.String()
 }
 
 func firstSessionDigest(t *testing.T, listing string) string {

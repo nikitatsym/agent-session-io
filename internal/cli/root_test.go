@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -91,6 +92,38 @@ func TestCompletionInstallConnectsDetectedShell(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "restart the shell") {
 		t.Fatalf("output = %q, want activation hint", output.String())
+	}
+}
+
+func TestPowerShellCompletionMatchesInstalledScript(t *testing.T) {
+	homeDir := t.TempDir()
+	run := func(arguments ...string) string {
+		root := newRoot(buildinfo.Info{Version: "0.1.2"}, rootOptions{
+			completionEnvironment: func() (completion.Environment, error) {
+				return completion.Environment{
+					HomeDir:   homeDir,
+					ConfigDir: filepath.Join(homeDir, ".config"),
+				}, nil
+			},
+			newUpdater: unusedUpdaterFactory(t),
+		})
+		var output bytes.Buffer
+		root.SetOut(&output)
+		root.SetArgs(append([]string{"completion"}, arguments...))
+		if err := root.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return output.String()
+	}
+	run("install", "powershell", "--profile", filepath.Join(homeDir, "profile.ps1"))
+	installed, err := os.ReadFile(filepath.Join(
+		homeDir, ".config", "sessionio", "completions", "powershell", "sessionio.ps1",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if printed := run("powershell"); printed != string(installed) {
+		t.Fatal("completion powershell differs from the installed script")
 	}
 }
 

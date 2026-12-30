@@ -476,7 +476,10 @@ const (
 	detailProvenance showDetail = "provenance"
 )
 
-func newShowCommand(newRegistry registryFactory) *cobra.Command {
+func newShowCommand(
+	newRegistry registryFactory,
+	endCompletion func(error),
+) *cobra.Command {
 	var detailValue string
 	cmd := newReaderCommand(
 		"show SESSION_ID",
@@ -531,7 +534,7 @@ prefix fails and lists the matching sessions.`
 
   # inspect raw native records
   sessionio show 2cef1615 --detail native`
-	cmd.ValidArgsFunction = completeSessionIDs(newRegistry)
+	cmd.ValidArgsFunction = completeSessionIDs(newRegistry, endCompletion)
 	cmd.Flags().StringVar(
 		&detailValue,
 		"detail",
@@ -564,6 +567,7 @@ func parseShowDetail(value string) (showDetail, error) {
 func newExportCommand(
 	info buildinfo.Info,
 	newRegistry registryFactory,
+	endCompletion func(error),
 ) *cobra.Command {
 	var formatValue string
 	cmd := newReaderCommand(
@@ -637,7 +641,7 @@ unique prefix of the ID or of its digest part is enough. Output
 defaults to streaming NDJSON; --format json buffers one document.`
 	cmd.Example = `  sessionio export 2cef1615 > session.ndjson
   sessionio export 2cef1615 --format json > session.json`
-	cmd.ValidArgsFunction = completeSessionIDs(newRegistry)
+	cmd.ValidArgsFunction = completeSessionIDs(newRegistry, endCompletion)
 	addFormatFlag(
 		cmd,
 		&formatValue,
@@ -649,7 +653,10 @@ defaults to streaming NDJSON; --format json buffers one document.`
 	return cmd
 }
 
-func completeSessionIDs(newRegistry registryFactory) cobra.CompletionFunc {
+func completeSessionIDs(
+	newRegistry registryFactory,
+	endCompletion func(error),
+) cobra.CompletionFunc {
 	return func(
 		cmd *cobra.Command,
 		args []string,
@@ -658,7 +665,9 @@ func completeSessionIDs(newRegistry registryFactory) cobra.CompletionFunc {
 		if len(args) != 0 {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
-		completions, _ := sessionCompletions(cmd, newRegistry)
+		completions, err := sessionCompletions(cmd, newRegistry)
+		endCompletion(err)
+		// ShellCompDirectiveError lets Bash and Fish fall back to file completion.
 		return completions, cobra.ShellCompDirectiveNoFileComp
 	}
 }

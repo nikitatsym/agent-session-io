@@ -194,7 +194,7 @@ func generate(root *cobra.Command, shell string, path string) error {
 	case "fish":
 		err = root.GenFishCompletion(&content, true)
 	case "powershell":
-		err = root.GenPowerShellCompletionWithDesc(&content)
+		err = WritePowerShell(&content, root, true)
 	case "zsh":
 		err = root.GenZshCompletion(&content)
 	default:

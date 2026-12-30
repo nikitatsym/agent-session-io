@@ -431,6 +431,9 @@ Lint includes project-owned Go checks and
 `go.sum` change, refresh `vendorHash` in `nix/package.nix` from the hash the
 failing build reports.
 
+The PowerShell completion test runs by default on Windows. To run it on Linux
+or macOS, put `pwsh` on PATH and run `go test -tags pwsh ./internal/completion`.
+
 Platform-specific runtime-presence helpers and tests use OS-specific build
 constraints. The CI `windows` job compiles and runs Windows tests with
 `go test ./...`. On Linux or macOS, `dev.py check` does not compile or run
