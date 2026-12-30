@@ -220,7 +220,10 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 		return nil, err
 	}
 	if metadata.header == nil {
-		return nil, adapter.error("read", string(session.ID), nil, errors.New("canonical metadata is unavailable"))
+		return nil, errors.Join(
+			adapter.error("read", string(session.ID), nil, errors.New("canonical metadata is unavailable")),
+			generation.Close(),
+		)
 	}
 	physicalSize, modTimeUnixNano := generation.PhysicalMetadata()
 	fresh := adapter.sessionRef(
@@ -238,7 +241,10 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 	fresh.Diagnostics = append(fresh.Diagnostics, metadata.diagnostics...)
 	branchParent, err := adapter.branchParent(ctx, fresh)
 	if err != nil {
-		return nil, adapter.error("read", string(fresh.ID), nil, err)
+		return nil, errors.Join(
+			adapter.error("read", string(fresh.ID), nil, err),
+			generation.Close(),
+		)
 	}
 	state := &readState{
 		adapter:           adapter,
