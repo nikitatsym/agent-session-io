@@ -77,6 +77,22 @@ creation times, Restart Manager for exact file ownership, and the owner-PID
 TCP tables for loopback listeners. Native Windows and WSL are separate
 execution boundaries; the platform itself is not treated as unsupported.
 
+All `lsof` calls for a snapshot share one deadline: 10 seconds after provider
+inspection starts. A `stat` warning about a mount point alone does not
+invalidate file matches. If `lsof` is missing, fails, or times out, providers
+that need its result discard any output from that call and mark exact matching
+`unavailable`, with the cause in `detail`.
+
+When providers recheck candidate processes, they skip exited processes,
+reused PIDs and other users' processes. Other errors make exact matching
+`unavailable`. The same rules apply to file owner rechecks on Linux and
+macOS. On Windows, if the reader cannot recheck a file owner, it skips that
+owner without changing the status of exact matching.
+
+When exact matching is `unavailable`, coverage is incomplete but the snapshot
+may include verified matches. On all platforms, cancellation during provider
+inspection returns an error instead of a snapshot.
+
 Presence inspection does not read target-process argv or environment and does
 not scan arbitrary ports.
 

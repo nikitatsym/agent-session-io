@@ -105,6 +105,40 @@ func providerStatus(
 	}
 }
 
+func recheckProcess(
+	ctx context.Context,
+	inspector runtimeprobe.Inspector,
+	process runtimeprobe.Process,
+) (current runtimeprobe.Process, running bool, err error) {
+	current, err = inspector.Process(ctx, process.Identity.PID)
+	if errors.Is(err, runtimeprobe.ErrProcessNotFound) ||
+		errors.Is(err, runtimeprobe.ErrProcessNotSameUser) {
+		return runtimeprobe.Process{}, false, nil
+	}
+	if err != nil {
+		return runtimeprobe.Process{}, false, fmt.Errorf(
+			"recheck process %d (%s): %w",
+			process.Identity.PID,
+			process.Executable,
+			err,
+		)
+	}
+	return current, current.Identity == process.Identity, nil
+}
+
+func reportUnchecked(capability *sessionio.PresenceCapabilityStatus, cause error) {
+	if cause == nil {
+		return
+	}
+	reason := sessionio.PresenceReasonInspectionFailed
+	capability.Support = sessionio.PresenceSupportUnavailable
+	capability.Reason = &reason
+	if capability.Detail != "" {
+		capability.Detail += "; "
+	}
+	capability.Detail += cause.Error()
+}
+
 type Provider interface {
 	Harness() sessionio.Harness
 	Inspect(context.Context, []sessionio.SessionRef) (ProviderResult, error)
@@ -151,6 +185,7 @@ func Observe(ctx context.Context, request Request) (sessionio.PresenceSnapshot, 
 	seenProviders := make(map[sessionio.Harness]struct{}, len(request.Providers))
 	groups := make(map[matchKey]*matchGroup)
 
+	ctx = runtimeprobe.WithLsofLimit(ctx)
 	for _, provider := range request.Providers {
 		if provider == nil {
 			return sessionio.PresenceSnapshot{}, errors.New("presence: provider must not be nil")
@@ -165,7 +200,8 @@ func Observe(ctx context.Context, request Request) (sessionio.PresenceSnapshot, 
 		seenProviders[harness] = struct{}{}
 
 		result, err := provider.Inspect(ctx, slices.Clone(sessionsByHarness[harness]))
-		if err != nil {
+		// On cancellation, a provider may return an unavailable status and no error.
+		if err = errors.Join(ctx.Err(), err); err != nil {
 			return sessionio.PresenceSnapshot{}, fmt.Errorf("inspect %s runtime presence: %w", harness, err)
 		}
 		if result.Status.Harness != harness {

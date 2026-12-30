@@ -3,12 +3,13 @@
 package runtimeprobe
 
 import (
-	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func platformRefineProcess(process Process) (Process, error) {
@@ -18,6 +19,9 @@ func platformRefineProcess(process Process) (Process, error) {
 		"stat",
 	)
 	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return Process{}, fmt.Errorf("%w: %w", ErrProcessNotFound, err)
+	}
 	if err != nil {
 		return Process{}, err
 	}
@@ -39,19 +43,6 @@ func platformRefineProcess(process Process) (Process, error) {
 	return process, nil
 }
 
-func platformExecutablePath(
-	_ context.Context,
-	pid uint64,
-	fallback string,
-	_ string,
-	_ bool,
-) string {
-	path, err := os.Readlink(filepath.Join("/proc", strconv.FormatUint(pid, 10), "exe"))
-	if err == nil {
-		return path
-	}
-	if filepath.IsAbs(fallback) {
-		return fallback
-	}
-	return ""
+func platformReadExecutable(pid uint64) (string, error) {
+	return os.Readlink(filepath.Join("/proc", strconv.FormatUint(pid, 10), "exe"))
 }

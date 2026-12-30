@@ -2,10 +2,12 @@ package presence
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,6 +68,32 @@ func TestClaudeProviderRequiresTrustedPathForVersionNamedProcess(t *testing.T) {
 		Inspector:       inspector,
 	})
 	if len(result.Processes) != 1 || result.Processes[0].Process.PID != 43 {
+		t.Fatalf("unexpected processes: %#v", result.Processes)
+	}
+}
+
+func TestClaudeProviderReportsPathLookupFailure(t *testing.T) {
+	root := t.TempDir()
+	start := fixtureProcessStart()
+	writeClaudeRegistryFixture(t, makeClaudeRegistryDir(t, root), 42, "native-1", start)
+	unchecked := fixtureRuntimeProcess(43, start, "2.1.220", "")
+	unchecked.ExecutablePathErr = errors.New("lsof failed")
+	result := inspectClaudeProvider(t, ClaudeProviderConfig{
+		ConfigDir: root,
+		Inspector: &fakeInspector{processes: []runtimeprobe.Process{
+			fixtureRuntimeProcess(42, start, "claude", ""),
+			unchecked,
+		}},
+	})
+	exact := result.Status.Capabilities[0]
+	if exact.Support != sessionio.PresenceSupportUnavailable ||
+		exact.Reason == nil ||
+		*exact.Reason != sessionio.PresenceReasonInspectionFailed ||
+		!strings.Contains(exact.Detail, "43") ||
+		!strings.Contains(exact.Detail, "lsof failed") {
+		t.Fatalf("unexpected exact-match status: %#v", exact)
+	}
+	if len(result.Processes) != 1 || result.Processes[0].Process.PID != 42 {
 		t.Fatalf("unexpected processes: %#v", result.Processes)
 	}
 }
@@ -165,6 +193,7 @@ type fakeInspector struct {
 	fileUses    []runtimeprobe.FileUse
 	err         error
 	fileUsesErr error
+	recheckErrs []error
 }
 
 func (inspector *fakeInspector) Processes(
@@ -177,6 +206,13 @@ func (inspector *fakeInspector) Process(
 	_ context.Context,
 	pid uint64,
 ) (runtimeprobe.Process, error) {
+	if len(inspector.recheckErrs) > 0 {
+		err := inspector.recheckErrs[0]
+		inspector.recheckErrs = inspector.recheckErrs[1:]
+		if err != nil {
+			return runtimeprobe.Process{}, err
+		}
+	}
 	for _, process := range inspector.processes {
 		if process.Identity.PID == pid {
 			return process, nil

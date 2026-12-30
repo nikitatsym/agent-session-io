@@ -83,14 +83,14 @@ func (provider *codexOpenFileProvider) Inspect(
 		)
 	}
 	codexProcesses := make(map[processKey]runtimeprobe.Process)
+	var unchecked error
 	for _, process := range processes {
 		if !isCodexProcessName(process.Executable) {
 			continue
 		}
-		current, err := provider.inspector.Process(ctx, process.Identity.PID)
-		if err != nil ||
-			current.Identity != process.Identity ||
-			!isCodexProcessName(current.Executable) {
+		current, running, err := recheckProcess(ctx, provider.inspector, process)
+		unchecked = errors.Join(unchecked, err)
+		if !running || !isCodexProcessName(current.Executable) {
 			continue
 		}
 		key := processKey{
@@ -106,13 +106,11 @@ func (provider *codexOpenFileProvider) Inspect(
 	}
 	uses, err := provider.inspector.FileUses(ctx, candidatePaths(candidates))
 	if err != nil {
-		if contextErr := ctx.Err(); contextErr != nil {
-			return ProviderResult{}, errors.Join(contextErr, err)
-		}
 		return provider.unavailableCodexFileResult(
 			ctx,
 			codexProcesses,
 			err,
+			unchecked,
 		)
 	}
 
@@ -143,8 +141,9 @@ func (provider *codexOpenFileProvider) Inspect(
 		Processes: make([]ProcessObservation, 0, len(codexProcesses)),
 	}
 	for key, process := range codexProcesses {
-		current, err := provider.inspector.Process(ctx, key.pid)
-		if err != nil || current.Identity != process.Identity {
+		_, running, err := recheckProcess(ctx, provider.inspector, process)
+		unchecked = errors.Join(unchecked, err)
+		if !running {
 			continue
 		}
 		observation := ProcessObservation{
@@ -161,6 +160,8 @@ func (provider *codexOpenFileProvider) Inspect(
 		}
 		result.Processes = append(result.Processes, observation)
 	}
+	result.Cause = unchecked
+	reportUnchecked(&result.Status.Capabilities[0], unchecked)
 	return result, nil
 }
 
@@ -183,18 +184,19 @@ func (provider *codexOpenFileProvider) unavailableCodexFileResult(
 	ctx context.Context,
 	processes map[processKey]runtimeprobe.Process,
 	cause error,
+	unchecked error,
 ) (ProviderResult, error) {
 	reason := sessionio.PresenceReasonProviderUnavailable
 	result := ProviderResult{
-		Cause:  cause,
 		Status: codexProviderStatus(sessionio.PresenceSupportSupported, nil, ""),
 	}
 	result.Status.Capabilities[0].Support = sessionio.PresenceSupportUnavailable
 	result.Status.Capabilities[0].Reason = &reason
 	result.Status.Capabilities[0].Detail = cause.Error()
 	for key, process := range processes {
-		current, err := provider.inspector.Process(ctx, key.pid)
-		if err != nil || current.Identity != process.Identity {
+		_, running, err := recheckProcess(ctx, provider.inspector, process)
+		unchecked = errors.Join(unchecked, err)
+		if !running {
 			continue
 		}
 		result.Processes = append(result.Processes, ProcessObservation{
@@ -207,6 +209,8 @@ func (provider *codexOpenFileProvider) unavailableCodexFileResult(
 			Evidence: processIdentityEvidence(),
 		})
 	}
+	result.Cause = errors.Join(cause, unchecked)
+	reportUnchecked(&result.Status.Capabilities[0], unchecked)
 	return result, nil
 }
 

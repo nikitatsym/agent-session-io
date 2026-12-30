@@ -3,31 +3,37 @@
 package runtimeprobe
 
 import (
-	"bytes"
-	"context"
 	"errors"
-	"os/exec"
-	"path/filepath"
-	"strconv"
+	"fmt"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
+var platformReadExecutable func(uint64) (string, error)
+
 func platformRefineProcess(process Process) (Process, error) {
 	if process.Identity.PID > uint64(^uint32(0)>>1) {
 		return Process{}, ErrProcessNotFound
 	}
-	info, err := unix.SysctlKinfoProc(
+	// SysctlKinfoProc reports EIO for both an empty reply (exited PID) and a malformed size.
+	replies, err := unix.SysctlKinfoProcSlice(
 		"kern.proc.pid",
 		int(process.Identity.PID),
 	)
+	if errors.Is(err, unix.ESRCH) {
+		return Process{}, fmt.Errorf("%w: %w", ErrProcessNotFound, err)
+	}
 	if err != nil {
 		return Process{}, err
 	}
+	if len(replies) == 0 {
+		return Process{}, ErrProcessNotFound
+	}
+	info := &replies[0]
 	if info.Proc.P_pid <= 0 ||
 		uint64(info.Proc.P_pid) != process.Identity.PID {
-		return Process{}, errors.New("Darwin process identity changed")
+		return Process{}, fmt.Errorf("%w: Darwin process identity changed", ErrProcessNotFound)
 	}
 	start := info.Proc.P_starttime
 	process.Identity.StartedAt = time.Unix(
@@ -36,37 +42,4 @@ func platformRefineProcess(process Process) (Process, error) {
 	).UTC()
 	process.Identity.token = uint64(start.Sec)*1_000_000 + uint64(start.Usec)
 	return process, nil
-}
-
-func platformExecutablePath(
-	ctx context.Context,
-	pid uint64,
-	fallback string,
-	lsofPath string,
-	resolve bool,
-) string {
-	if filepath.IsAbs(fallback) {
-		return fallback
-	}
-	if !resolve || lsofPath == "" {
-		return ""
-	}
-	command := exec.CommandContext(
-		ctx,
-		lsofPath,
-		"-a",
-		"-p",
-		strconv.FormatUint(pid, 10),
-		"-d",
-		"txt",
-		"-Fn",
-	)
-	// The full image path is optional for non-version-named processes.
-	output, _ := command.Output()
-	for _, line := range bytes.Split(output, []byte{'\n'}) {
-		if len(line) > 1 && line[0] == 'n' && filepath.IsAbs(string(line[1:])) {
-			return string(line[1:])
-		}
-	}
-	return ""
 }

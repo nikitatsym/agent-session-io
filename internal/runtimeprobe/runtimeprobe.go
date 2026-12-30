@@ -15,6 +15,19 @@ var (
 	ErrFileUseUnavailable = errors.New("exact file-use inspection is unavailable")
 )
 
+const lsofLimit = 10 * time.Second
+
+type lsofDeadlineKey struct{}
+
+// WithLsofLimit gives all lsof calls one deadline without limiting ps.
+func WithLsofLimit(ctx context.Context) context.Context {
+	return withLsofDeadline(ctx, time.Now().Add(lsofLimit))
+}
+
+func withLsofDeadline(ctx context.Context, deadline time.Time) context.Context {
+	return context.WithValue(ctx, lsofDeadlineKey{}, deadline)
+}
+
 type ProcessIdentity struct {
 	PID       uint64
 	StartedAt time.Time
@@ -25,6 +38,8 @@ type Process struct {
 	Identity       ProcessIdentity
 	Executable     string
 	ExecutablePath string
+	// Some processes can be identified by name even if the path lookup fails.
+	ExecutablePathErr error
 }
 
 type FileUse struct {

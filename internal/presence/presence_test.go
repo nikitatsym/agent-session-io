@@ -2,11 +2,58 @@ package presence
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	sessionio "github.com/nikitatsym/agent-session-io"
+	"github.com/nikitatsym/agent-session-io/internal/runtimeprobe"
 )
+
+func TestProvidersReportRecheckFailures(t *testing.T) {
+	broken := errors.New("run ps: signal: killed")
+	inspect := map[string]func(*testing.T, *fakeInspector) ProviderResult{
+		"claude": func(t *testing.T, inspector *fakeInspector) ProviderResult {
+			root := t.TempDir()
+			writeClaudeRegistryFixture(
+				t, makeClaudeRegistryDir(t, root), 42, "native-1", fixtureProcessStart(),
+			)
+			return inspectClaudeProvider(t, ClaudeProviderConfig{ConfigDir: root, Inspector: inspector})
+		},
+		"codex": func(t *testing.T, inspector *fakeInspector) ProviderResult {
+			return inspectCodexProvider(t, t.TempDir(), inspector)
+		},
+	}
+	for _, test := range []struct {
+		name    string
+		errs    []error
+		support sessionio.PresenceSupport
+	}{
+		{"first recheck fails", []error{broken}, sessionio.PresenceSupportUnavailable},
+		{"last recheck fails", []error{nil, broken}, sessionio.PresenceSupportUnavailable},
+		{"process exits", []error{nil, runtimeprobe.ErrProcessNotFound}, sessionio.PresenceSupportSupported},
+	} {
+		for harness, inspect := range inspect {
+			t.Run(harness+" "+test.name, func(t *testing.T) {
+				result := inspect(t, &fakeInspector{
+					processes: []runtimeprobe.Process{
+						fixtureRuntimeProcess(42, fixtureProcessStart(), harness, ""),
+					},
+					recheckErrs: test.errs,
+				})
+				exact := result.Status.Capabilities[0]
+				if exact.Support != test.support || len(result.Processes) != 0 {
+					t.Fatalf("status = %#v, processes = %#v", exact, result.Processes)
+				}
+				if test.support == sessionio.PresenceSupportUnavailable &&
+					(strings.Count(exact.Detail, "42") != 1 || !strings.Contains(exact.Detail, broken.Error())) {
+					t.Fatalf("detail = %q", exact.Detail)
+				}
+			})
+		}
+	}
+}
 
 func TestObserveResolvesOnlyOneExactOccurrence(t *testing.T) {
 	sessions := []sessionio.SessionRef{

@@ -113,8 +113,10 @@ func (provider *claudeProvider) Inspect(
 		)
 	}
 	candidates := make([]runtimeprobe.Process, 0)
+	var unchecked error
 	for _, process := range processes {
-		candidate, ok := provider.validatedClaudeProcess(ctx, process)
+		candidate, ok, err := provider.validatedClaudeProcess(ctx, process)
+		unchecked = errors.Join(unchecked, err)
 		if ok {
 			candidates = append(candidates, candidate)
 		}
@@ -143,18 +145,18 @@ func (provider *claudeProvider) Inspect(
 	}
 
 	for _, process := range candidates {
-		observation, keep, err := provider.inspectClaudeProcess(
-			ctx,
-			registryDir,
-			process,
-		)
+		observation, err := inspectClaudeProcess(registryDir, process)
 		if err != nil {
 			return ProviderResult{}, err
 		}
-		if keep {
+		_, running, err := recheckProcess(ctx, provider.inspector, process)
+		unchecked = errors.Join(unchecked, err)
+		if running {
 			result.Processes = append(result.Processes, observation)
 		}
 	}
+	result.Cause = unchecked
+	reportUnchecked(&result.Status.Capabilities[0], unchecked)
 	return result, nil
 }
 
@@ -176,31 +178,40 @@ func claudeProviderStatus(
 func (provider *claudeProvider) validatedClaudeProcess(
 	ctx context.Context,
 	process runtimeprobe.Process,
-) (runtimeprobe.Process, bool) {
+) (runtimeprobe.Process, bool, error) {
 	name := strings.TrimSuffix(strings.ToLower(process.Executable), ".exe")
 	if name != "claude" && !isClaudeVersionName(name) {
-		return runtimeprobe.Process{}, false
+		return runtimeprobe.Process{}, false, nil
 	}
-	current, err := provider.inspector.Process(ctx, process.Identity.PID)
-	if err != nil || current.Identity != process.Identity {
-		return runtimeprobe.Process{}, false
+	current, running, err := recheckProcess(ctx, provider.inspector, process)
+	if err != nil || !running {
+		return runtimeprobe.Process{}, false, err
 	}
 	currentName := strings.TrimSuffix(strings.ToLower(current.Executable), ".exe")
 	if currentName == "claude" {
-		return current, true
+		return current, true, nil
 	}
-	if !isClaudeVersionName(currentName) ||
-		!pathWithinAnyRoot(current.ExecutablePath, provider.executableRoots) {
-		return runtimeprobe.Process{}, false
+	if !isClaudeVersionName(currentName) {
+		return runtimeprobe.Process{}, false, nil
 	}
-	return current, true
+	if current.ExecutablePathErr != nil {
+		return runtimeprobe.Process{}, false, fmt.Errorf(
+			"process %d (%s) may be Claude: %w",
+			current.Identity.PID,
+			current.Executable,
+			current.ExecutablePathErr,
+		)
+	}
+	if !pathWithinAnyRoot(current.ExecutablePath, provider.executableRoots) {
+		return runtimeprobe.Process{}, false, nil
+	}
+	return current, true, nil
 }
 
-func (provider *claudeProvider) inspectClaudeProcess(
-	ctx context.Context,
+func inspectClaudeProcess(
 	registryDir string,
 	process runtimeprobe.Process,
-) (ProcessObservation, bool, error) {
+) (ProcessObservation, error) {
 	instance := sessionio.ProcessInstance{
 		PID:       process.Identity.PID,
 		StartedAt: process.Identity.StartedAt.UTC(),
@@ -212,45 +223,41 @@ func (provider *claudeProvider) inspectClaudeProcess(
 	)
 	registry, found, err := readClaudeRegistry(registryPath)
 	if err != nil {
-		return ProcessObservation{}, false, err
+		return ProcessObservation{}, err
 	}
 	if !found {
 		return ProcessObservation{
 			Process:  instance,
 			Reason:   sessionio.PresenceReasonNoSessionIdentity,
 			Evidence: processIdentityEvidence(),
-		}, true, nil
+		}, nil
 	}
 	if registry.PID != process.Identity.PID {
-		return ProcessObservation{}, false, fmt.Errorf(
+		return ProcessObservation{}, fmt.Errorf(
 			"Claude runtime registry %q PID does not match its live process",
 			registryPath,
 		)
 	}
 	if registry.SessionID == "" {
-		return ProcessObservation{}, false, fmt.Errorf(
+		return ProcessObservation{}, fmt.Errorf(
 			"Claude runtime registry %q has no sessionId",
 			registryPath,
 		)
 	}
 	startedAt, err := parseClaudeProcessStart(registry.ProcessStart)
 	if err != nil {
-		return ProcessObservation{}, false, fmt.Errorf(
+		return ProcessObservation{}, fmt.Errorf(
 			"parse Claude runtime registry %q procStart: %w",
 			registryPath,
 			err,
 		)
 	}
-	current, err := provider.inspector.Process(ctx, process.Identity.PID)
-	if err != nil || current.Identity != process.Identity {
-		return ProcessObservation{}, false, nil
-	}
-	if !current.Identity.StartedAt.Truncate(time.Second).Equal(startedAt) {
+	if !process.Identity.StartedAt.Truncate(time.Second).Equal(startedAt) {
 		return ProcessObservation{
 			Process:  instance,
 			Reason:   sessionio.PresenceReasonStaleProcessIdentity,
 			Evidence: processIdentityEvidence(),
-		}, true, nil
+		}, nil
 	}
 	evidence := []sessionio.PresenceEvidence{{
 		Kind:      sessionio.PresenceEvidenceNativeSessionRegistry,
@@ -264,7 +271,7 @@ func (provider *claudeProvider) inspectClaudeProcess(
 			Evidence:        evidence,
 		}},
 		Evidence: evidence,
-	}, true, nil
+	}, nil
 }
 
 type claudeRegistry struct {

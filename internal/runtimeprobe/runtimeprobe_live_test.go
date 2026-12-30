@@ -31,7 +31,11 @@ func assertLiveFileOwnership(
 		t.Fatal(err)
 	}
 	defer file.Close()
-	uses, err := inspector.FileUses(context.Background(), []string{file.Name()})
+	unopened := file.Name() + ".unopened"
+	if err := os.WriteFile(unopened, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uses, err := inspector.FileUses(context.Background(), []string{file.Name(), unopened})
 	if err != nil {
 		t.Fatal(err)
 	}
