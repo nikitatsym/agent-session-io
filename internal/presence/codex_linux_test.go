@@ -2,6 +2,7 @@ package presence
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,19 @@ import (
 	sessionio "github.com/nikitatsym/agent-session-io"
 	"github.com/nikitatsym/agent-session-io/internal/runtimeprobe"
 )
+
+const programArgument = "wait-for-stdin-eof"
+
+// The copy started by startProgram gets EOF on stdin if the test process dies.
+func TestMain(m *testing.M) {
+	if len(os.Args) != 2 || os.Args[1] != programArgument {
+		os.Exit(m.Run())
+	}
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
 
 func TestCodexReportsPSFailureAtEachRecheck(t *testing.T) {
 	home := t.TempDir()
@@ -72,19 +86,16 @@ echo '%d %d Sat Jul 25 10:11:12 2026 codex'
 // A successful /proc/<pid>/exe lookup overrides the name from ps.
 func startProgram(t *testing.T, path string, open ...*os.File) int {
 	t.Helper()
-	sleep, err := exec.LookPath("sleep")
+	program, err := os.ReadFile("/proc/self/exe")
 	if err != nil {
 		t.Fatal(err)
 	}
-	program, err := os.ReadFile(sleep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	command := exec.Command(path, "60")
+	writeExecutable(t, path, string(program))
+	command := exec.Command(path, programArgument)
 	command.ExtraFiles = open
-	// Multi-call binaries select sleep by argv[0].
-	command.Args[0] = "sleep"
-	writeExecutable(t, command.Path, string(program))
+	if _, err := command.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +103,8 @@ func startProgram(t *testing.T, path string, open ...*os.File) int {
 		if err := command.Process.Kill(); err != nil {
 			t.Error(err)
 		}
-		if err := command.Wait(); command.ProcessState == nil {
-			t.Error(err)
+		if err := command.Wait(); err == nil || err.Error() != "signal: killed" {
+			t.Errorf("command.Wait() = %v, want signal: killed", err)
 		}
 	})
 	return command.Process.Pid

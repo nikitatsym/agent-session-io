@@ -44,8 +44,9 @@ func TestRosterReportsUnreadableProcess(t *testing.T) {
 func TestFileOwnersReportPipeReadErrors(t *testing.T) {
 	for name, descriptor := range map[string]int{"stdout": 1, "stderr": 2} {
 		t.Run(name, func(t *testing.T) {
+			// The shell's fd 1 may already point to the output file when readlink runs.
 			inspector := inspectorWithLsof(t, fmt.Sprintf(
-				`readlink "/proc/$$/fd/%d" > "$0.name"; mv "$0.name" "$0.pipe"
+				`exec 3>&%d; readlink "/proc/$$/fd/3" > "$0.name"; mv "$0.name" "$0.pipe"
 while [ -e "$0" ] && [ ! -e "$0.broken" ]; do sleep 0.01; done; exit 1`,
 				descriptor,
 			))
