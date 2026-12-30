@@ -1,6 +1,7 @@
 package completion
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -179,6 +180,155 @@ func TestInstallRejectsMalformedManagedBlock(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "malformed") {
 		t.Fatalf("error = %v, want malformed marker error", err)
+	}
+}
+
+const savedProfile = "export KEEP_ME=1\n"
+
+func saveProfile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), ".bashrc")
+	if err := os.WriteFile(path, []byte(savedProfile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func siblings(t *testing.T, path string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, entry := range entries {
+		if entry.Name() != filepath.Base(path) {
+			paths = append(paths, filepath.Join(filepath.Dir(path), entry.Name()))
+		}
+	}
+	return paths
+}
+
+func TestRefusedReplacementPreservesProfile(t *testing.T) {
+	path := saveProfile(t)
+	refused := errors.New("replacement refused")
+	files := diskProfileFiles()
+	files.rename = func(source string, destination string) error {
+		if destination == path {
+			return refused
+		}
+		return os.Rename(source, destination)
+	}
+
+	if err := files.write(path, []byte("updated\n")); !errors.Is(err, refused) {
+		t.Fatalf("error = %v, want the refusal", err)
+	}
+	if profile := readFile(t, path); profile != savedProfile {
+		t.Fatalf("profile = %q", profile)
+	}
+	if left := siblings(t, path); len(left) != 0 {
+		t.Fatalf("files left beside the profile: %v", left)
+	}
+}
+
+type faultyProfile struct {
+	*os.File
+	faults map[string]error
+}
+
+func (profile faultyProfile) Chmod(mode os.FileMode) error {
+	return errors.Join(profile.faults["chmod"], profile.File.Chmod(mode))
+}
+
+func (profile faultyProfile) Write(content []byte) (int, error) {
+	count, err := profile.File.Write(content)
+	return count, errors.Join(profile.faults["write"], err)
+}
+
+func (profile faultyProfile) Sync() error {
+	return errors.Join(profile.faults["sync"], profile.File.Sync())
+}
+
+func (profile faultyProfile) Close() error {
+	return errors.Join(profile.faults["close"], profile.File.Close())
+}
+
+func TestProfileWriteReportsAllErrorsAndLeftoverPath(t *testing.T) {
+	for _, steps := range [][]string{
+		{"chmod", "close"},
+		{"write", "close"},
+		{"sync", "close"},
+		{"close"},
+		{"rename"},
+	} {
+		for _, removable := range []bool{true, false} {
+			name := strings.Join(steps, "+")
+			if !removable {
+				name += "+remove"
+			}
+			t.Run(name, func(t *testing.T) {
+				path := saveProfile(t)
+				faults := map[string]error{}
+				for _, step := range steps {
+					faults[step] = errors.New(step + " failed")
+				}
+				if !removable {
+					faults["remove"] = errors.New("remove failed")
+				}
+				files := diskProfileFiles()
+				files.create = func(directory string) (temporaryProfile, error) {
+					file, err := os.CreateTemp(directory, "temporary-*")
+					return faultyProfile{File: file, faults: faults}, err
+				}
+				if faults["rename"] != nil {
+					files.rename = func(string, string) error { return faults["rename"] }
+				}
+				if !removable {
+					files.remove = func(string) error { return faults["remove"] }
+				}
+
+				err := files.write(path, []byte("updated\n"))
+				for _, fault := range faults {
+					if !errors.Is(err, fault) {
+						t.Errorf("error = %v, want %v", err, fault)
+					}
+				}
+				if profile := readFile(t, path); profile != savedProfile {
+					t.Errorf("profile = %q", profile)
+				}
+				left := siblings(t, path)
+				if removable {
+					if len(left) != 0 {
+						t.Errorf("files left beside the profile: %v", left)
+					}
+					return
+				}
+				if len(left) != 1 || !strings.Contains(err.Error(), left[0]) {
+					t.Errorf("error = %v does not name the files left: %v", err, left)
+				}
+			})
+		}
+	}
+}
+
+func TestProfileWriteKeepsFileAtReusedTempPath(t *testing.T) {
+	path := saveProfile(t)
+	files := diskProfileFiles()
+	files.rename = func(source string, destination string) error {
+		if err := os.Rename(source, destination); err != nil {
+			return err
+		}
+		return os.WriteFile(source, []byte("foreign\n"), 0o600)
+	}
+
+	if err := files.write(path, []byte("updated\n")); err != nil {
+		t.Fatal(err)
+	}
+	if profile := readFile(t, path); profile != "updated\n" {
+		t.Fatalf("profile = %q", profile)
+	}
+	if left := siblings(t, path); len(left) != 1 || readFile(t, left[0]) != "foreign\n" {
+		t.Fatalf("files beside the profile = %v, want the foreign one", left)
 	}
 }
 

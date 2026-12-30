@@ -2,6 +2,7 @@ package completion
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -281,13 +282,34 @@ func ensureManagedBlock(path string, block string) error {
 	if bytes.Equal(content, updated) {
 		return nil
 	}
-	if err := writeProfile(path, updated); err != nil {
-		return err
-	}
-	return nil
+	return diskProfileFiles().write(path, updated)
 }
 
-func writeProfile(path string, content []byte) error {
+type temporaryProfile interface {
+	Name() string
+	Chmod(os.FileMode) error
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+type profileFiles struct {
+	create func(directory string) (temporaryProfile, error)
+	rename func(source string, destination string) error
+	remove func(path string) error
+}
+
+func diskProfileFiles() profileFiles {
+	return profileFiles{
+		create: func(directory string) (temporaryProfile, error) {
+			return os.CreateTemp(directory, ".sessionio-profile-*")
+		},
+		rename: os.Rename,
+		remove: os.Remove,
+	}
+}
+
+func (files profileFiles) write(path string, content []byte) error {
 	mode := os.FileMode(0o644)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
@@ -295,61 +317,49 @@ func writeProfile(path string, content []byte) error {
 		return fmt.Errorf("stat profile: %w", err)
 	}
 
-	temporary, err := os.CreateTemp(filepath.Dir(path), ".sessionio-profile-*")
+	temporary, err := files.create(filepath.Dir(path))
 	if err != nil {
 		return fmt.Errorf("create temporary profile: %w", err)
 	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
-
-	if err := temporary.Chmod(mode); err != nil {
-		temporary.Close()
-		return fmt.Errorf("set temporary profile mode: %w", err)
+	if err := fillProfile(temporary, mode, content); err != nil {
+		return errors.Join(err, files.discard(temporary.Name()))
 	}
-	if _, err := temporary.Write(content); err != nil {
-		temporary.Close()
-		return fmt.Errorf("write temporary profile: %w", err)
-	}
-	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return fmt.Errorf("sync temporary profile: %w", err)
-	}
-	if err := temporary.Close(); err != nil {
-		return fmt.Errorf("close temporary profile: %w", err)
-	}
-	if err := replaceFile(temporaryPath, path); err != nil {
-		return fmt.Errorf("replace profile: %w", err)
+	if err := files.rename(temporary.Name(), path); err != nil {
+		return errors.Join(
+			fmt.Errorf("replace profile: %w", err),
+			files.discard(temporary.Name()),
+		)
 	}
 	return nil
 }
 
-func replaceFile(source string, destination string) error {
-	if err := os.Rename(source, destination); err == nil {
+func fillProfile(temporary temporaryProfile, mode os.FileMode, content []byte) error {
+	err := writeTemporary(temporary, mode, content)
+	if closeErr := temporary.Close(); closeErr != nil {
+		return errors.Join(err, fmt.Errorf("close temporary profile: %w", closeErr))
+	}
+	return err
+}
+
+func writeTemporary(temporary temporaryProfile, mode os.FileMode, content []byte) error {
+	if err := temporary.Chmod(mode); err != nil {
+		return fmt.Errorf("set temporary profile mode: %w", err)
+	}
+	if _, err := temporary.Write(content); err != nil {
+		return fmt.Errorf("write temporary profile: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		return fmt.Errorf("sync temporary profile: %w", err)
+	}
+	return nil
+}
+
+func (files profileFiles) discard(temporaryPath string) error {
+	err := files.remove(temporaryPath)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	backup, err := os.CreateTemp(filepath.Dir(destination), ".sessionio-profile-backup-*")
-	if err != nil {
-		return err
-	}
-	backupPath := backup.Name()
-	if err := backup.Close(); err != nil {
-		return err
-	}
-	if err := os.Remove(backupPath); err != nil {
-		return err
-	}
-	defer os.Remove(backupPath)
-
-	if err := os.Rename(destination, backupPath); err != nil {
-		return err
-	}
-	if err := os.Rename(source, destination); err != nil {
-		if rollbackErr := os.Rename(backupPath, destination); rollbackErr != nil {
-			return fmt.Errorf("%w; rollback failed: %w", err, rollbackErr)
-		}
-		return err
-	}
-	return os.Remove(backupPath)
+	return fmt.Errorf("temporary profile %s is left behind: %w", temporaryPath, err)
 }
 
 func quotePOSIX(value string) string {
