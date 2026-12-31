@@ -1013,6 +1013,49 @@ func TestIDLessOperationalFirstRecordUsesFilenameIdentity(t *testing.T) {
 	}
 }
 
+// checkedContext runs change at its context check number at.
+type checkedContext struct {
+	context.Context
+	checks, at int
+	change     func()
+}
+
+func (ctx *checkedContext) Err() error {
+	ctx.checks++
+	if ctx.checks == ctx.at {
+		ctx.change()
+	}
+	return ctx.Context.Err()
+}
+
+func TestMessageAppendedDuringAListingChangesTheNextRevision(t *testing.T) {
+	home := t.TempDir()
+	id := "11111111-1111-4111-8111-111111111144"
+	path := filepath.Join(home, "projects", "-append", id+".jsonl")
+	message := func(second int) string {
+		return fmt.Sprintf(`{"type":"user","sessionId":%q,"timestamp":"2026-07-25T10:00:0%dZ","message":{"role":"user","content":"text"}}`, id, second)
+	}
+	writeJSONL(t, path, message(1))
+	adapter := newTestAdapter(t, home)
+	list := func(ctx context.Context) sessionio.SessionRef {
+		return collectOpened(t, func() (sessionio.Stream[sessionio.SessionRef], error) {
+			return adapter.Sessions(ctx, sessionio.SessionRequest{})
+		})[0]
+	}
+	undisturbed := &checkedContext{Context: context.Background()}
+	list(undisturbed)
+	during := list(&checkedContext{Context: context.Background(), at: undisturbed.checks, change: func() {
+		writeJSONL(t, path, message(1), message(2))
+	}})
+	after := list(context.Background())
+	if during.LastMessageAt.Second() != 1 || after.LastMessageAt.Second() != 2 {
+		t.Fatalf("last messages at %v and %v, want the append between the two listings", during.LastMessageAt, after.LastMessageAt)
+	}
+	if during.DiscoveryRevision == after.DiscoveryRevision {
+		t.Fatal("the old date and the new one share a revision")
+	}
+}
+
 func TestDiscoveryRevisionIncludesSelectedTitleEvidence(t *testing.T) {
 	home := t.TempDir()
 	id := "11111111-1111-4111-8111-111111111143"

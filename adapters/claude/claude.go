@@ -438,6 +438,12 @@ type sessionSnapshot struct {
 func (adapter *Adapter) readSessionRef(ctx context.Context, occurrence occurrence) (*sessionSnapshot, error) {
 	path := filepath.Join(adapter.configDir, filepath.FromSlash(occurrence.relative))
 	base := adapter.baseLocator(occurrence)
+	// Taken after the content, it would put an old title or date under a new revision.
+	info, err := os.Stat(path)
+	if err != nil {
+		locator := adapter.sourceLocator(occurrence.relative)
+		return nil, adapter.error("sessions", "", &locator, err)
+	}
 	result, err := sourceio.OpenJSONLGeneration(ctx, sourceio.FileSpec{OpenPath: path, Locator: base}, sourceio.OpenOptions{TailMode: sourceio.TailModeGrowing, SizePolicy: sourceio.RecordSizePolicy{MaxBytes: adapter.maxRecordBytes}})
 	if err != nil {
 		return nil, adapter.error("sessions", "", sourceErrorLocator(err, base), err)
@@ -479,11 +485,6 @@ func (adapter *Adapter) readSessionRef(ctx context.Context, occurrence occurrenc
 		native.Agent = &sessionio.NativeAgentMetadata{Role: meta.AgentType, Path: occurrence.relative}
 	}
 	occurrenceID := adapter.occurrenceID(occurrence)
-	info, err := os.Stat(path)
-	if err != nil {
-		locator := adapter.sourceLocator(occurrence.relative)
-		return nil, adapter.error("sessions", "", &locator, err)
-	}
 	discoveryRevision := adapter.discoveryRevision(occurrence, info, append(first.Data, first.Framing...), sidecarInfo, sidecarBytes, titleEvidence)
 	ref := sessionio.SessionRef{ID: sessionio.SessionID(sourceio.DerivedID("session", string(occurrenceID), nativeID)), NativeID: nativeID, Title: title, DiscoveryRevision: discoveryRevision, Native: native, Occurrence: sessionio.SourceOccurrence{ID: occurrenceID, SourceID: adapter.sourceID, Harness: sessionio.HarnessClaude, Locator: adapter.sourceLocator(occurrence.relative)}, CreatedAt: createdAt, LastMessageAt: lastMessageAt, Diagnostics: diagnostics}
 	return &sessionSnapshot{ref: ref, sidecar: meta, sidecarBytes: sidecarBytes, sidecarInfo: sidecarInfo}, nil

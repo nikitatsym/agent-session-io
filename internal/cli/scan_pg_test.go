@@ -10,12 +10,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	sessionio "github.com/nikitatsym/agent-session-io"
 	"github.com/nikitatsym/agent-session-io/internal/catalog"
+	"github.com/nikitatsym/agent-session-io/internal/config"
+	"github.com/nikitatsym/agent-session-io/internal/readercache"
 )
 
 const cliEndpointEnv = "SESSIONIO_TEST_DATABASE_URL"
@@ -238,6 +242,69 @@ func (fixture *scanFixture) scan(arguments ...string) scanRecord {
 	fixture.t.Helper()
 	output := fixture.mustRun(append([]string{"scan", "--format", "json"}, arguments...)...)
 	return decodeScanRecord(fixture.t, output)
+}
+
+// changingAdapter changes the sources after the listing, before the first read.
+type changingAdapter struct {
+	sessionio.Adapter
+	change func()
+}
+
+func (adapter changingAdapter) Read(ctx context.Context, session sessionio.SessionRef) (sessionio.Stream[sessionio.ReadItem], error) {
+	adapter.change()
+	return adapter.Adapter.Read(ctx, session)
+}
+
+func (fixture *scanFixture) scanWhile(change func()) scanRecord {
+	fixture.t.Helper()
+	change = sync.OnceFunc(change)
+	root, output, diagnostic := testRootWithRegistry(time.Now, nil, func(sources config.Sources, cache *readercache.Store) (*sessionio.Registry, error) {
+		registry, err := newDefaultRegistry(sources, cache)
+		if err != nil {
+			return nil, err
+		}
+		var adapters []sessionio.Adapter
+		for _, harness := range []sessionio.Harness{sessionio.HarnessCodex, sessionio.HarnessClaude, sessionio.HarnessOMP} {
+			adapter, _ := registry.Adapter(harness)
+			adapters = append(adapters, changingAdapter{adapter, change})
+		}
+		return sessionio.NewRegistry(adapters...)
+	})
+	root.SetArgs([]string{"--config", fixture.configPath, "scan", "--format", "json"})
+	if err := root.Execute(); err != nil {
+		fixture.t.Fatalf("scan: %v\n%s", err, diagnostic)
+	}
+	return decodeScanRecord(fixture.t, output.String())
+}
+
+func TestScanStoresTheSessionItRead(t *testing.T) {
+	fixture := newScanFixture(t)
+	id := "a0000000-0000-4000-8000-000000000021"
+	omp := filepath.Join(filepath.Dir(fixture.configPath), "empty-omp", "sessions", "a", "session.jsonl")
+	write := func(changed ...string) {
+		tail := func(records ...string) []string {
+			if len(changed) == 0 {
+				return nil
+			}
+			return records
+		}
+		fixture.rollout(id, append([]string{sessionMeta(id), userRecord(1, "before")}, tail(userRecord(2, "after"))...)...)
+		fixture.claudeTranscript(id, append([]string{claudeRecord(id, "one", "before")}, tail(fmt.Sprintf(`{"type":"custom-title","sessionId":%q,"customTitle":"after"}`, id))...)...)
+		fixture.write(omp, append([]string{`{"type":"session","version":3,"id":"omp","title":"before"}`}, tail(`{"type":"title_change","id":"t","parentId":null,"title":"after"}`)...)...)
+	}
+	write()
+	fixture.initialize()
+	first := fixture.scanWhile(func() { write("changed") })
+	if titled := fixture.queryInt("SELECT count(*) FROM {schema}.session_revision JOIN {schema}.scan_checkpoint USING (revision_hash) WHERE title = 'after' AND snapshot_size = source_size"); titled != 2 {
+		t.Errorf("sessions with the changed title and its snapshot = %d, want those of Claude and OMP", titled)
+	}
+	if last := fixture.queryInt("SELECT extract(second FROM last_message_at)::bigint FROM {schema}.derived_session WHERE harness = 'codex'"); last != 2 {
+		t.Errorf("last Codex message at second %d, want 2", last)
+	}
+	second := fixture.scan()
+	if first.Retention.SessionsRead != 3 || second.Retention.SessionsRead != 0 || second.Retention.SessionsReused != 3 {
+		t.Errorf("scans = %+v and %+v, want the second to reuse all three sessions", first.Retention, second.Retention)
+	}
 }
 
 func decodeScanRecord(t *testing.T, output string) scanRecord {

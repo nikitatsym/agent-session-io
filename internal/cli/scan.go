@@ -619,6 +619,10 @@ func (run *scanRun) readSession(
 		return err
 	}
 	run.retention.SessionsRead++
+	if len(items) > 0 {
+		// The source can change after the listing.
+		session = items[0].Session
+	}
 	observed := observeSnapshot(items, locator)
 	blob, err := catalog.CompressSnapshot(observed.data)
 	if err != nil {
