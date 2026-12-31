@@ -158,6 +158,15 @@ func (adapter *Adapter) discover(ctx context.Context) ([]string, []sessionio.Dia
 			diagnostics = append(diagnostics, diagnostic("omp_symlink_skipped", "symlinked source entry is not followed", adapter.locator(relative), nil))
 			return nil
 		}
+		if strings.Count(relative, "/") > 2 {
+			// At shallower depths, local can be a bucket and changes.jsonl a transcript.
+			if entry.IsDir() && entry.Name() == "local" {
+				return filepath.SkipDir
+			}
+			if entry.Name() == "changes.jsonl" {
+				return nil
+			}
+		}
 		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".jsonl") {
 			paths = append(paths, relative)
 		}

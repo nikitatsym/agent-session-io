@@ -359,6 +359,37 @@ func TestExternalPayloadsAboveRecordLimitBecomeLimitations(t *testing.T) {
 	}
 }
 
+func TestDiscoverySkipsNestedChangeLogsAndLocalDirectories(t *testing.T) {
+	header := func(id string) string { return fmt.Sprintf(`{"type":"session","version":3,"id":%q}`+"\n", id) }
+	root := t.TempDir()
+	writeFixture(t, root, "sessions/a/tree.jsonl", header("tree"))
+	writeFixture(t, root, "sessions/a/tree/child.jsonl", header("child"))
+	writeFixture(t, root, "sessions/a/tree/child/grandchild.jsonl", header("grandchild"))
+	writeFixture(t, root, "sessions/a/changes.jsonl", header("session named changes"))
+	writeFixture(t, root, "sessions/local/other.jsonl", header("bucket named local"))
+	for _, relative := range []string{"tree/changes.jsonl", "tree/child/changes.jsonl", "tree/local/results.jsonl", "tree/local/trial/results.jsonl"} {
+		writeFixture(t, root, "sessions/a/"+relative, `{"type":"change","path":"x"}`+"\n")
+	}
+	adapter := fixtureAdapter(t, root)
+	found := map[string]bool{}
+	for _, ref := range sessions(t, adapter) {
+		found[ref.NativeID] = true
+		items(t, adapter, ref)
+	}
+	want := map[string]bool{"tree": true, "child": true, "grandchild": true, "session named changes": true, "bucket named local": true}
+	if !reflect.DeepEqual(found, want) {
+		t.Fatalf("sessions = %v, want %v", found, want)
+	}
+
+	damaged := "sessions/a/tree/damaged.jsonl"
+	writeFixture(t, root, damaged, `{"type":"change","path":"x"}`+"\n")
+	_, err := adapter.Sessions(context.Background(), sessionio.SessionRequest{})
+	var located *sessionio.ReaderError
+	if !errors.As(err, &located) || located.Locator == nil || located.Locator.File.Path != damaged {
+		t.Fatalf("got %v, want a read error for %s", err, damaged)
+	}
+}
+
 func TestHistoricalDatesAndMalformedBoundaries(t *testing.T) {
 	for _, version := range []int{1, 2, 3} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {

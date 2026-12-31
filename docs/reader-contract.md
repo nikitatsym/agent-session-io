@@ -420,6 +420,8 @@ buckets and nested subagent namespaces. OMP v1, v2, and v3 source records are
 read without migration or rewriting. Current title slots, complete headers,
 all entries, and framing remain byte-exact; a growing unterminated tail stays
 pending. Unknown records remain explicit unknown events.
+Under `sessions/<bucket>/<session>/`, discovery skips `changes.jsonl` files
+and `local/` directories by name at any depth.
 
 Native entry parents produce `reply_to` edges only for unique targets. The
 last persisted non-header entry is the deterministic reload `active_leaf`;
