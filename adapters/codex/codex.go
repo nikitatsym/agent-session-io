@@ -167,7 +167,7 @@ func (adapter *Adapter) Sessions(ctx context.Context, request sessionio.SessionR
 		key := string(adapter.occurrenceID(occurrence))
 		stamp, stamped := adapter.listingStamp(occurrence)
 		if stamped && adapter.cache != nil {
-			if cached, found := adapter.cache.Lookup(key, stamp); found {
+			if cached, _, found := adapter.cache.Lookup(key, stamp); found {
 				refs = append(refs, cached)
 				continue
 			}
@@ -180,7 +180,7 @@ func (adapter *Adapter) Sessions(ctx context.Context, request sessionio.SessionR
 			continue
 		}
 		if stamped && adapter.cache != nil {
-			adapter.cache.Retain(key, stamp, *ref)
+			adapter.cache.Retain(key, stamp, *ref, nil)
 		}
 		refs = append(refs, *ref)
 	}

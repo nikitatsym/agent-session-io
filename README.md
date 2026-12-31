@@ -185,9 +185,10 @@ the same date facts. `list --current` reports sessions tied to live Codex or
 Claude processes; `--current=exact` excludes probable evidence before matching
 and regrouping. Runtime presence cannot be combined with `--since` or `--until`.
 
-Listing is served through an advisory per-source cache, so a warm `list`,
-shell completion, session-selector resolution, and `scan` open no transcript
-whose size, modification time, and file identity are unchanged. The cache never
+`list`, shell completion, session-selector resolution, and `scan` use an
+advisory per-source cache. They can skip reopening a transcript if its size,
+modification time, and file identity are unchanged. For OMP, the same must hold
+for referenced blobs, artifacts, and agent outputs. The cache never
 changes an output byte: an absent, stale, corrupt, or unwritable cache only
 costs the source read it could not save. A cache file that cannot be parsed is
 discarded whole and reported on stderr as a human diagnostic. Runtime presence

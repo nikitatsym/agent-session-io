@@ -28,6 +28,12 @@ func writeFixture(t *testing.T, root, relative, data string) {
 		t.Fatal(err)
 	}
 }
+func removeFixture(t *testing.T, root, relative string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(root, filepath.FromSlash(relative))); err != nil {
+		t.Fatal(err)
+	}
+}
 func fixtureAdapter(t *testing.T, root string) *Adapter {
 	t.Helper()
 	config := DefaultConfig()

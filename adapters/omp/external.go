@@ -1,12 +1,14 @@
 package omp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,8 +17,11 @@ import (
 	"strings"
 
 	sessionio "github.com/nikitatsym/agent-session-io"
+	"github.com/nikitatsym/agent-session-io/internal/fileid"
 	"github.com/nikitatsym/agent-session-io/internal/sourceio"
 )
+
+const truncationNotice = "[Session persistence truncated large content]"
 
 var blobPattern = regexp.MustCompile(`^blob:sha256:([0-9a-f]{64})$`)
 var artifactPattern = regexp.MustCompile(`(?:artifact://([0-9]+)|agent://([A-Za-z0-9_.-]+))`)
@@ -32,46 +37,40 @@ type externalPayload struct {
 	oversized bool
 }
 
-func (state *readState) indexExternal(data []byte, transcript string) error {
-	var value any
-	if err := json.Unmarshal(data, &value); err != nil {
-		return err
+// A JSON \u00XX escape can hide any character in a reference prefix.
+func mayRefer(data []byte) bool {
+	for _, hint := range [][]byte{[]byte("blob:"), []byte("artifact:"), []byte("agent:"), []byte(`\u00`)} {
+		if bytes.Contains(data, hint) {
+			return true
+		}
 	}
-	return walkStrings(value, func(text string) error {
+	return false
+}
+
+func (state *readState) indexExternal(data []byte, transcript string) error {
+	if !mayRefer(data) {
+		return nil
+	}
+	return walkRecord(data, func(text string) error {
 		refs, err := nativeReferences(text)
 		if err != nil {
 			return err
 		}
 		for _, ref := range refs {
+			if state.referenced[ref.text] {
+				continue
+			}
+			state.referenced[ref.text] = true
+			state.references = append(state.references, ref.text)
+			candidates, err := state.adapter.locate(transcript, ref, state.revision)
+			if err != nil {
+				return err
+			}
 			if ref.blob != "" {
-				if err := state.acquireExternal(ref.text, "blobs/"+ref.blob, "blob", "application/octet-stream", ref.blob); err != nil {
+				if err := state.acquireExternal(ref.text, candidates[0], "blob", "application/octet-stream", ref.blob); err != nil {
 					return err
 				}
-				continue
-			}
-			if _, found := state.external[ref.text]; found {
-				continue
-			}
-			var candidates []string
-			for _, dir := range artifactDirectories(transcript) {
-				entries, err := os.ReadDir(filepath.Join(state.adapter.root, filepath.FromSlash(dir)))
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-				for _, entry := range entries {
-					if ref.agent != "" {
-						if entry.Name() == ref.agent+".md" || entry.Name() == ref.agent+".json" {
-							candidates = append(candidates, dir+"/"+entry.Name())
-						}
-					} else if strings.HasPrefix(entry.Name(), ref.artifact+".") && strings.HasSuffix(entry.Name(), ".log") {
-						candidates = append(candidates, dir+"/"+entry.Name())
-					}
-				}
-				if len(candidates) != 0 {
-					break
-				}
-			}
-			if ref.agent != "" {
+			} else if ref.agent != "" {
 				if len(candidates) == 0 {
 					candidates = []string{strings.TrimSuffix(transcript, ".jsonl") + "/" + ref.agent + ".md"}
 				}
@@ -99,6 +98,51 @@ func (state *readState) indexExternal(data []byte, transcript string) error {
 		}
 		return nil
 	})
+}
+
+// A local artifact can replace a shared one without a change to the transcript.
+func (adapter *Adapter) locate(transcript string, ref nativeReference, revision hash.Hash) ([]string, error) {
+	paths := []string{"blobs/" + ref.blob}
+	if ref.blob == "" {
+		var err error
+		if paths, err = adapter.artifactPaths(transcript, ref); err != nil {
+			return nil, err
+		}
+	}
+	_, _ = io.WriteString(revision, "\x00"+ref.text)
+	for _, path := range paths {
+		stamp, err := fileid.Stamp(filepath.Join(adapter.root, filepath.FromSlash(path)))
+		if errors.Is(err, os.ErrNotExist) {
+			stamp = "absent"
+		} else if err != nil {
+			return nil, err
+		}
+		_, _ = io.WriteString(revision, "\x00"+path+":"+stamp)
+	}
+	return paths, nil
+}
+
+func (adapter *Adapter) artifactPaths(transcript string, ref nativeReference) ([]string, error) {
+	var paths []string
+	for _, dir := range artifactDirectories(transcript) {
+		entries, err := os.ReadDir(filepath.Join(adapter.root, filepath.FromSlash(dir)))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if ref.agent != "" {
+				if entry.Name() == ref.agent+".md" || entry.Name() == ref.agent+".json" {
+					paths = append(paths, dir+"/"+entry.Name())
+				}
+			} else if strings.HasPrefix(entry.Name(), ref.artifact+".") && strings.HasSuffix(entry.Name(), ".log") {
+				paths = append(paths, dir+"/"+entry.Name())
+			}
+		}
+		if len(paths) != 0 {
+			break
+		}
+	}
+	return paths, nil
 }
 
 type nativeReference struct {
@@ -141,6 +185,17 @@ func artifactDirectories(transcript string) []string {
 	return result
 }
 
+func walkRecord(data []byte, visit func(string) error) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	// Scanning strings must not reject valid JSON numbers outside the float64 range.
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return err
+	}
+	return walkStrings(value, visit)
+}
+
 func walkStrings(value any, visit func(string) error) error {
 	switch value := value.(type) {
 	case string:
@@ -167,9 +222,6 @@ func walkStrings(value any, visit func(string) error) error {
 }
 
 func (state *readState) acquireExternal(reference, relative, kind, mediaType, expectedHash string) error {
-	if _, found := state.external[reference]; found {
-		return nil
-	}
 	nativeReference := reference
 	if kind == "agent_output" {
 		nativeReference = strings.TrimSuffix(reference, ":"+filepath.Base(relative))
@@ -215,14 +267,13 @@ func (state *readState) acquireExternal(reference, relative, kind, mediaType, ex
 }
 
 func (state *readState) limitations(data []byte) ([]sessionio.SourceLimitation, error) {
-	var value any
-	if err := json.Unmarshal(data, &value); err != nil {
-		return nil, err
+	if !mayRefer(data) && !bytes.Contains(data, []byte(truncationNotice)) {
+		return nil, nil
 	}
 	var limitations []sessionio.SourceLimitation
 	seen := map[string]bool{}
-	err := walkStrings(value, func(text string) error {
-		if strings.Contains(text, "[Session persistence truncated large content]") && !seen["truncated"] {
+	err := walkRecord(data, func(text string) error {
+		if strings.Contains(text, truncationNotice) && !seen["truncated"] {
 			seen["truncated"] = true
 			limitations = append(limitations, sessionio.SourceLimitation{Kind: sessionio.LimitationKindUpstreamTruncation, Detail: "OMP truncated content before persistence"})
 		}

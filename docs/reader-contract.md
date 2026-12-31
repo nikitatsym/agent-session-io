@@ -447,13 +447,23 @@ Present `blob:sha256:<hash>` payloads within the record limit are verified
 against their content address and emitted as byte-exact external
 observations. Image content keeps the native external reference; missing blobs
 are unavailable with an explicit missing-external-payload limitation.
-Referenced tool artifacts and agent-output files are acquired from the session
-or nearest enclosing shared artifact namespace. Available external bytes and
-provenance are retained in catalog
-external snapshots and survive state export/import and source deletion;
+For tool artifacts (`artifact://<N>`) and agent outputs (`agent://<ID>`), the
+reader searches the session's artifact directory, then enclosing artifact
+directories, stopping at the first directory with a match. Other references,
+such as `local://<N>.log`, remain text; the reader does not look for their files.
+The catalog's external snapshots retain available bytes and provenance across
+state export/import and source deletion;
 missing references do not create an observation. A payload above the record
 limit is neither read nor emitted; its referencing observation carries an
 oversized-external-payload limitation, and an image naming it is unavailable.
+
+The discovery revision tracks which files `blob:`, `artifact://`, and `agent://`
+references resolve to, plus the size, modification time, and identity of each
+file and the transcript. It also tracks the native IDs that fork and control
+parent paths resolve to. For forks, the revision changes when the parent ID
+gains or loses a unique match among other sessions, or when a different session
+becomes that match.
+
 Persistence truncation remains an upstream limitation. Repository identity and
 transient branch selection are not inferred. OMP archives/backups outside live
 `sessions/*.jsonl` discovery are not imported, and that discovery coverage is

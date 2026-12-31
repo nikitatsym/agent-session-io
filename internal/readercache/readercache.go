@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -167,17 +168,17 @@ type sourceCache struct {
 func (source *sourceCache) Lookup(
 	key string,
 	stamp string,
-) (sessionio.SessionRef, bool) {
+) (sessionio.SessionRef, []string, bool) {
 	source.mutex.Lock()
 	defer source.mutex.Unlock()
 	source.load()
 	source.used = true
 	entry, found := source.entries[key]
 	if !found || entry.Stamp != stamp || entry.Session == nil {
-		return sessionio.SessionRef{}, false
+		return sessionio.SessionRef{}, nil, false
 	}
 	source.touched[key] = struct{}{}
-	return cloneRef(*entry.Session), true
+	return cloneRef(*entry.Session), slices.Clone(entry.References), true
 }
 
 // Retain stores the listing record that key produced under stamp.
@@ -185,6 +186,7 @@ func (source *sourceCache) Retain(
 	key string,
 	stamp string,
 	ref sessionio.SessionRef,
+	references []string,
 ) {
 	source.mutex.Lock()
 	defer source.mutex.Unlock()
@@ -192,11 +194,12 @@ func (source *sourceCache) Retain(
 	source.used = true
 	retained := cloneRef(ref)
 	source.entries[key] = &record{
-		Schema:  Schema,
-		Kind:    kindEntry,
-		Key:     key,
-		Stamp:   stamp,
-		Session: &retained,
+		Schema:     Schema,
+		Kind:       kindEntry,
+		Key:        key,
+		Stamp:      stamp,
+		Session:    &retained,
+		References: slices.Clone(references),
 	}
 	source.touched[key] = struct{}{}
 	source.dirty = true
@@ -253,12 +256,13 @@ func (source *sourceCache) flush() {
 }
 
 type record struct {
-	Schema  string                `json:"schema"`
-	Kind    string                `json:"kind"`
-	Source  string                `json:"source,omitempty"`
-	Key     string                `json:"key,omitempty"`
-	Stamp   string                `json:"stamp,omitempty"`
-	Session *sessionio.SessionRef `json:"session,omitempty"`
+	Schema     string                `json:"schema"`
+	Kind       string                `json:"kind"`
+	Source     string                `json:"source,omitempty"`
+	Key        string                `json:"key,omitempty"`
+	Stamp      string                `json:"stamp,omitempty"`
+	Session    *sessionio.SessionRef `json:"session,omitempty"`
+	References []string              `json:"references,omitempty"`
 }
 
 func readFile(path string) (map[string]*record, error) {

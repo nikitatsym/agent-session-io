@@ -4,14 +4,14 @@ package sessionio
 // never changes what an adapter lists: a miss, a changed stamp, or an
 // unusable cache only costs the source read that produced the record before.
 //
-// The stamp is opaque to the cache and is built by the adapter from the size,
-// modification time, and file identity of every container the listing record
-// was read from.
+// The adapter builds the stamp from file sizes, modification times, and
+// identities. It checks any additional files named by the references before
+// reusing a record. The cache treats both stamp and references as opaque.
 type ListingCache interface {
-	// Lookup returns the retained listing record for key while stamp matches.
-	Lookup(key string, stamp string) (SessionRef, bool)
-	// Retain stores the listing record that key produced under stamp.
-	Retain(key string, stamp string, ref SessionRef)
+	// Lookup returns the record and its references if key and stamp match.
+	Lookup(key string, stamp string) (SessionRef, []string, bool)
+	// Retain stores the record and its references under key and stamp.
+	Retain(key string, stamp string, ref SessionRef, references []string)
 }
 
 // ListingCacheSource hands an adapter the advisory cache of one source. An

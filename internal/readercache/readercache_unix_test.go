@@ -21,7 +21,7 @@ func TestAnUnwritableDirectoryReportsAndKeepsWorking(t *testing.T) {
 		}
 	})
 	store := newTestStore(t, filepath.Join(parent, "cache"))
-	listingCache(t, store).Retain("occurrence-a", "stamp-1", testRef("a", "x"))
+	listingCache(t, store).Retain("occurrence-a", "stamp-1", testRef("a", "x"), nil)
 	store.Flush()
 	diagnostics := store.Diagnostics()
 	if len(diagnostics) != 1 ||

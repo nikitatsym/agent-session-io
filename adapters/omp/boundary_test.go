@@ -7,11 +7,56 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
 	sessionio "github.com/nikitatsym/agent-session-io"
 )
+
+func TestRecordsPreserveNumbersOutsideFloat64Range(t *testing.T) {
+	root := t.TempDir()
+	records := []string{
+		`{"type":"session","version":3,"id":"numbers"}`,
+		`{"type":"custom","id":"plain","parentId":null,"customType":"x","data":1e999}`,
+		`{"type":"custom","id":"referring","parentId":"plain","customType":"x","data":[1e999,"agent://Peer"]}`,
+	}
+	writeFixture(t, root, "sessions/a/file.jsonl", strings.Join(records, "\n")+"\n")
+	adapter := fixtureAdapter(t, root)
+	read := items(t, adapter, sessions(t, adapter)[0])
+	if len(read) != len(records) {
+		t.Fatalf("read %d records, want %d", len(read), len(records))
+	}
+	for index, item := range read {
+		if string(item.Observation.Representation.Data) != records[index] {
+			t.Fatalf("record = %s, want %s", item.Observation.Representation.Data, records[index])
+		}
+		requireEncodable(t, item)
+	}
+	if limitations := read[2].Observation.Limitations; len(limitations) != 1 || limitations[0].Detail != "agent://Peer" {
+		t.Fatalf("limitations = %+v, want one for missing agent://Peer", limitations)
+	}
+}
+
+func TestLiteralAndEscapedTruncationNotices(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root, "sessions/a/file.jsonl", strings.Join([]string{
+		`{"type":"session","version":3,"id":"truncated"}`,
+		`{"type":"custom","id":"literal","parentId":null,"customType":"x","data":"kept\n[Session persistence truncated large content]"}`,
+		`{"type":"custom","id":"escaped","parentId":"literal","customType":"x","data":"\u005bSession persistence truncated large content]"}`,
+		`{"type":"custom","id":"complete","parentId":"escaped","customType":"x","data":"kept"}`,
+	}, "\n")+"\n")
+	adapter := fixtureAdapter(t, root)
+	truncated := map[string]bool{}
+	for _, item := range items(t, adapter, sessions(t, adapter)[0]) {
+		for _, limitation := range item.Observation.Limitations {
+			truncated[item.Observation.NativeKey] = limitation.Kind == sessionio.LimitationKindUpstreamTruncation
+		}
+	}
+	if want := map[string]bool{"literal": true, "escaped": true}; !maps.Equal(truncated, want) {
+		t.Fatalf("truncated records = %v, want %v", truncated, want)
+	}
+}
 
 func TestBlobIntegrityAndMalformedParentEvidence(t *testing.T) {
 	t.Run("blob integrity", func(t *testing.T) {

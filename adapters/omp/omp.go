@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sessionio "github.com/nikitatsym/agent-session-io"
@@ -41,7 +44,7 @@ type Adapter struct {
 	sourceID       sessionio.SourceID
 	cache          sessionio.ListingCache
 	mu             sync.RWMutex
-	refs           []sessionio.SessionRef
+	lineage        *lineage
 }
 
 func New(config Config) (*Adapter, error) {
@@ -60,7 +63,7 @@ func New(config Config) (*Adapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("omp: resolve agent directory: %w", err)
 	}
-	adapter := &Adapter{root: root, maxRecordBytes: config.MaxRecordBytes, sourceID: sessionio.SourceID(sourceio.DerivedID("source", "omp", root))}
+	adapter := &Adapter{root: root, maxRecordBytes: config.MaxRecordBytes, sourceID: sessionio.SourceID(sourceio.DerivedID("source", "omp", root)), lineage: newLineage(nil)}
 	if config.Cache != nil {
 		adapter.cache, _ = config.Cache.ListingCache(string(adapter.sourceID))
 	}
@@ -149,6 +152,9 @@ func (adapter *Adapter) discover(ctx context.Context) ([]string, []sessionio.Dia
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if entry.Type().IsRegular() && !strings.HasSuffix(entry.Name(), ".jsonl") {
+			return nil
+		}
 		relative, err := filepath.Rel(adapter.root, path)
 		if err != nil {
 			return err
@@ -167,7 +173,7 @@ func (adapter *Adapter) discover(ctx context.Context) ([]string, []sessionio.Dia
 				return nil
 			}
 		}
-		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".jsonl") {
+		if entry.Type().IsRegular() {
 			paths = append(paths, relative)
 		}
 		return nil
@@ -207,71 +213,127 @@ func (adapter *Adapter) Sessions(ctx context.Context, request sessionio.SessionR
 			return values([]sessionio.SessionRef{})
 		}
 	}
-	refs := make([]sessionio.SessionRef, 0, len(paths))
-	for _, relative := range paths {
-		stamp, stampErr := adapter.listingStamp(relative)
-		if stampErr != nil {
-			return nil, adapter.readerError("sessions", "", adapter.locator(relative), stampErr)
+	listings := make([]listing, len(paths))
+	var changed []*listing
+	for index, relative := range paths {
+		stamp, err := adapter.transcriptStamp(relative)
+		if err != nil {
+			return nil, adapter.readerError("sessions", "", adapter.locator(relative), err)
 		}
+		listings[index] = listing{relative: relative, stamp: stamp}
 		if adapter.cache != nil {
-			if ref, found := adapter.cache.Lookup(relative, stamp); found {
-				refs = append(refs, ref)
-				continue
+			if ref, references, found := adapter.cache.Lookup(relative, stamp); found {
+				// Rereading the transcript locates a payload error at the record that names it.
+				revision, err := adapter.discoveryRevision(relative, stamp, references)
+				if err == nil && revision == ref.DiscoveryRevision {
+					listings[index].ref = &ref
+					continue
+				}
 			}
 		}
-		state, err := adapter.open(ctx, relative)
-		if err != nil {
-			return nil, err
-		}
-		if state == nil {
-			continue
-		}
-		ref := state.session
-		if err := state.generation.Close(); err != nil {
-			return nil, err
-		}
-		if adapter.cache != nil && stamp == strings.TrimPrefix(string(ref.DiscoveryRevision), "omp:") {
-			adapter.cache.Retain(relative, stamp, ref)
-		}
-		refs = append(refs, ref)
+		changed = append(changed, &listings[index])
 	}
-	resolveRelationships(refs)
+	adapter.readListings(ctx, changed)
+	for _, listed := range changed {
+		if listed.err != nil {
+			return nil, listed.err
+		}
+		if listed.ref != nil && adapter.cache != nil {
+			adapter.cache.Retain(listed.relative, listed.stamp, *listed.ref, listed.references)
+		}
+	}
+	refs := make([]sessionio.SessionRef, 0, len(paths))
+	transcripts := make(map[string]identity, len(paths))
+	for _, listed := range listings {
+		transcript := identity{stamp: listed.stamp}
+		if listed.ref != nil {
+			refs = append(refs, *listed.ref)
+			transcript.nativeID, transcript.session = listed.ref.NativeID, listed.ref.ID
+		}
+		transcripts[filepath.Join(adapter.root, filepath.FromSlash(listed.relative))] = transcript
+	}
+	known := newLineage(transcripts)
+	for index := range refs {
+		ref := &refs[index]
+		_, unknownPaths := known.resolve(ref)
+		for range unknownPaths {
+			ref.Diagnostics = append(ref.Diagnostics, diagnostic("omp_session_parent_unresolved", "opaque session parent path is not a discovered transcript", ref.Occurrence.Locator, nil))
+		}
+	}
 	adapter.mu.Lock()
-	adapter.refs = refs
+	adapter.lineage = known
 	adapter.mu.Unlock()
 	return values(refs)
 }
 
-// Blob and artifact availability participates in freshness even when JSONL bytes do not change.
-func (adapter *Adapter) listingStamp(relative string) (string, error) {
-	stamp, err := fileid.Stamp(filepath.Join(adapter.root, filepath.FromSlash(relative)))
-	if err != nil {
-		return "", err
-	}
-	for _, root := range append([]string{"blobs"}, artifactDirectories(relative)...) {
-		err := filepath.WalkDir(filepath.Join(adapter.root, filepath.FromSlash(root)), func(path string, entry os.DirEntry, walkErr error) error {
-			if errors.Is(walkErr, os.ErrNotExist) {
-				stamp += "\x00" + root + ":absent"
-				return nil
+type listing struct {
+	relative   string
+	stamp      string
+	ref        *sessionio.SessionRef // Nil until the transcript has a complete session header.
+	references []string
+	err        error
+}
+
+// Report the first read error in path order, regardless of which reader finishes first.
+func (adapter *Adapter) readListings(ctx context.Context, listings []*listing) {
+	var next atomic.Int64
+	var failed atomic.Bool
+	var readers sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), len(listings)) {
+		readers.Go(func() {
+			for !failed.Load() {
+				index := int(next.Add(1)) - 1
+				if index >= len(listings) {
+					return
+				}
+				if listings[index].err = adapter.readListing(ctx, listings[index]); listings[index].err != nil {
+					failed.Store(true)
+				}
 			}
-			if walkErr != nil {
-				return walkErr
-			}
-			if entry.IsDir() && path != filepath.Join(adapter.root, filepath.FromSlash(root)) {
-				return filepath.SkipDir
-			}
-			part, err := fileid.Stamp(path)
-			if err != nil {
-				return err
-			}
-			stamp += "\x00" + path + ":" + part
-			return nil
 		})
+	}
+	readers.Wait()
+}
+
+func (adapter *Adapter) readListing(ctx context.Context, listed *listing) error {
+	state, err := adapter.open(ctx, listed.relative, listed.stamp, false)
+	if err != nil || state == nil {
+		return err
+	}
+	ref := state.session
+	listed.ref, listed.references = &ref, state.references
+	return state.generation.Close()
+}
+
+func (adapter *Adapter) transcriptStamp(relative string) (string, error) {
+	return fileid.Stamp(filepath.Join(adapter.root, filepath.FromSlash(relative)))
+}
+
+// A scan reuses the saved payloads whenever the discovery revision matches.
+func (adapter *Adapter) discoveryRevision(relative, stamp string, references []string) (sessionio.DiscoveryRevision, error) {
+	revision := newRevision(stamp)
+	for _, text := range references {
+		refs, err := nativeReferences(text)
 		if err != nil {
 			return "", err
 		}
+		for _, ref := range refs {
+			if _, err := adapter.locate(relative, ref, revision); err != nil {
+				return "", err
+			}
+		}
 	}
-	return digest([]byte(stamp)), nil
+	return revisionToken(revision), nil
+}
+
+func newRevision(stamp string) hash.Hash {
+	revision := sha256.New()
+	_, _ = io.WriteString(revision, stamp)
+	return revision
+}
+
+func revisionToken(revision hash.Hash) sessionio.DiscoveryRevision {
+	return sessionio.DiscoveryRevision(fmt.Sprintf("omp:%x", revision.Sum(nil)))
 }
 
 type entry struct {
@@ -296,6 +358,14 @@ type recordMeta struct {
 	locator sessionio.SourceLocator
 }
 
+var errHeaderRead = errors.New("OMP session header read")
+
+// A failed close is joined to the error that ended the read.
+func onlyHeaderRead(err error) bool {
+	var joined interface{ Unwrap() []error }
+	return errors.Is(err, errHeaderRead) && !errors.As(err, &joined)
+}
+
 type readState struct {
 	adapter          *Adapter
 	session          sessionio.SessionRef
@@ -305,6 +375,9 @@ type readState struct {
 	lastOrdinal      uint64
 	parents          map[string][]recordMeta
 	tools            map[string]*toolIndex
+	revision         hash.Hash
+	references       []string
+	referenced       map[string]bool
 	external         map[string]*externalPayload
 	externalOrder    []string
 	externalPosition int
@@ -312,13 +385,10 @@ type readState struct {
 	branchTarget     sessionio.SessionID
 }
 
-func (adapter *Adapter) open(ctx context.Context, relative string) (*readState, error) {
+// A stamp taken after the read could pair old data with a newer revision.
+func (adapter *Adapter) open(ctx context.Context, relative, stamp string, headerOnly bool) (*readState, error) {
 	base := *adapter.locator(relative).File
-	stamp, err := adapter.listingStamp(relative)
-	if err != nil {
-		return nil, adapter.readerError("read", "", adapter.locator(relative), err)
-	}
-	state := &readState{adapter: adapter, version: 1, parents: map[string][]recordMeta{}, tools: map[string]*toolIndex{}, external: map[string]*externalPayload{}}
+	state := &readState{adapter: adapter, version: 1, parents: map[string][]recordMeta{}, tools: map[string]*toolIndex{}, revision: newRevision(stamp), referenced: map[string]bool{}, external: map[string]*externalPayload{}}
 	var header *entry
 	var slot *entry
 	var created, last *time.Time
@@ -365,6 +435,9 @@ func (adapter *Adapter) open(ctx context.Context, relative string) (*readState, 
 			created, dates = sourceTimestamp(value.Timestamp, false, "session.timestamp", locator)
 			diagnostics = append(diagnostics, dates...)
 			title = value.Title
+			if headerOnly {
+				return errHeaderRead
+			}
 			return nil
 		}
 		if value.Type == "session" || value.Type == "title" {
@@ -405,6 +478,9 @@ func (adapter *Adapter) open(ctx context.Context, relative string) (*readState, 
 		}
 		return nil
 	}})
+	if onlyHeaderRead(err) {
+		return state, nil
+	}
 	if err != nil {
 		return nil, adapter.readerError("read", state.session.ID, errorLocator(err, base), err)
 	}
@@ -422,7 +498,7 @@ func (adapter *Adapter) open(ctx context.Context, relative string) (*readState, 
 		title = slot.Title
 	}
 	state.session.Title, state.session.CreatedAt, state.session.LastMessageAt, state.session.Diagnostics = title, created, last, diagnostics
-	state.session.DiscoveryRevision = sessionio.DiscoveryRevision("omp:" + stamp)
+	state.session.DiscoveryRevision = revisionToken(state.revision)
 	if header.ParentSession != "" {
 		state.session.Native.Relationships = append(state.session.Native.Relationships, sessionio.NativeRelationshipHint{Kind: sessionio.NativeRelationshipKindForkParent, TargetNativeID: header.ParentSession})
 	}
@@ -447,7 +523,11 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 	if index == len(paths) || paths[index] != locator.File.Path {
 		return nil, adapter.readerError("read", session.ID, locator, errors.New("session occurrence is not a discovered OMP transcript"))
 	}
-	state, err := adapter.open(ctx, locator.File.Path)
+	stamp, err := adapter.transcriptStamp(locator.File.Path)
+	if err != nil {
+		return nil, adapter.readerError("read", session.ID, locator, err)
+	}
+	state, err := adapter.open(ctx, locator.File.Path, stamp, false)
 	if err != nil {
 		return nil, err
 	}
@@ -457,48 +537,11 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 	if state.session.ID != session.ID {
 		return nil, errors.Join(adapter.readerError("read", session.ID, locator, errors.New("native session identity changed")), state.generation.Close())
 	}
-	adapter.mu.RLock()
-	refs := adapter.refs
-	adapter.mu.RUnlock()
-	if refs == nil {
-		refsStream, err := adapter.Sessions(ctx, sessionio.SessionRequest{})
-		if err != nil {
-			return nil, errors.Join(err, state.generation.Close())
-		}
-		if err := refsStream.Close(); err != nil {
-			return nil, errors.Join(err, state.generation.Close())
-		}
-		adapter.mu.RLock()
-		refs = adapter.refs
-		adapter.mu.RUnlock()
+	known, err := adapter.refreshLineage(ctx, paths)
+	if err != nil {
+		return nil, errors.Join(err, state.generation.Close())
 	}
-	for hintIndex := range state.session.Native.Relationships {
-		hint := &state.session.Native.Relationships[hintIndex]
-		for _, ref := range refs {
-			file := ref.Occurrence.Locator.File
-			target := hint.TargetNativeID
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(adapter.root, filepath.FromSlash(target))
-			}
-			if filepath.Clean(target) == filepath.Clean(filepath.Join(file.Root, filepath.FromSlash(file.Path))) {
-				hint.TargetNativeID = ref.NativeID
-			}
-		}
-	}
-	for _, hint := range state.session.Native.Relationships {
-		if hint.Kind != sessionio.NativeRelationshipKindForkParent {
-			continue
-		}
-		var targets []sessionio.SessionID
-		for _, ref := range refs {
-			if ref.NativeID == hint.TargetNativeID && ref.ID != state.session.ID {
-				targets = append(targets, ref.ID)
-			}
-		}
-		if len(targets) == 1 {
-			state.branchTarget = targets[0]
-		}
-	}
+	state.branchTarget, _ = known.resolve(&state.session)
 	return sessionio.NewStream(state.next, state.generation.Close)
 }
 

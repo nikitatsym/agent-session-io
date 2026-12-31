@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,13 +71,17 @@ func TestARetainedRecordSurvivesAFlushByteForByte(t *testing.T) {
 	directory := t.TempDir()
 	store := newTestStore(t, directory)
 	retained := testRef("session-a", "first record")
-	listingCache(t, store).Retain("occurrence-a", "stamp-1", retained)
+	references := []string{"agent://Peer", "artifact://2"}
+	listingCache(t, store).Retain("occurrence-a", "stamp-1", retained, references)
 	store.Flush()
 
 	reopened := newTestStore(t, directory)
-	loaded, found := listingCache(t, reopened).Lookup("occurrence-a", "stamp-1")
+	loaded, loadedReferences, found := listingCache(t, reopened).Lookup("occurrence-a", "stamp-1")
 	if !found {
 		t.Fatal("a retained record was not reused")
+	}
+	if !slices.Equal(loadedReferences, references) {
+		t.Fatalf("references = %q, want %q", loadedReferences, references)
 	}
 	before, err := json.Marshal(retained)
 	if err != nil {
@@ -98,8 +103,8 @@ func TestAChangedStampIsAMiss(t *testing.T) {
 	directory := t.TempDir()
 	store := newTestStore(t, directory)
 	cache := listingCache(t, store)
-	cache.Retain("occurrence-a", "stamp-1", testRef("session-a", "first"))
-	if _, found := cache.Lookup("occurrence-a", "stamp-2"); found {
+	cache.Retain("occurrence-a", "stamp-1", testRef("session-a", "first"), nil)
+	if _, _, found := cache.Lookup("occurrence-a", "stamp-2"); found {
 		t.Fatal("a changed stamp was reused")
 	}
 }
@@ -109,8 +114,8 @@ func retainTwo(t *testing.T, directory string) {
 	t.Helper()
 	store := newTestStore(t, directory)
 	cache := listingCache(t, store)
-	cache.Retain("occurrence-a", "stamp-1", testRef("session-a", "first"))
-	cache.Retain("occurrence-b", "stamp-2", testRef("session-b", "second"))
+	cache.Retain("occurrence-a", "stamp-1", testRef("session-a", "first"), nil)
+	cache.Retain("occurrence-b", "stamp-2", testRef("session-b", "second"), nil)
 	store.Flush()
 }
 
@@ -119,7 +124,7 @@ func retainTwo(t *testing.T, directory string) {
 func requireDiscarded(t *testing.T, directory string) {
 	t.Helper()
 	store := newTestStore(t, directory)
-	if _, found := listingCache(t, store).Lookup("occurrence-a", "stamp-1"); found {
+	if _, _, found := listingCache(t, store).Lookup("occurrence-a", "stamp-1"); found {
 		t.Fatal("a record of an unusable cache file was reused")
 	}
 	diagnostics := store.Diagnostics()
@@ -161,13 +166,13 @@ func TestAFlushDropsAnOccurrenceThisRunDidNotList(t *testing.T) {
 	retainTwo(t, directory)
 
 	second := newTestStore(t, directory)
-	if _, found := listingCache(t, second).Lookup("occurrence-a", "stamp-1"); !found {
+	if _, _, found := listingCache(t, second).Lookup("occurrence-a", "stamp-1"); !found {
 		t.Fatal("the first record was not reused")
 	}
 	second.Flush()
 
 	third := newTestStore(t, directory)
-	if _, found := listingCache(t, third).Lookup("occurrence-b", "stamp-2"); found {
+	if _, _, found := listingCache(t, third).Lookup("occurrence-b", "stamp-2"); found {
 		t.Fatal("an unlisted occurrence survived the rewrite")
 	}
 }
@@ -175,7 +180,7 @@ func TestAFlushDropsAnOccurrenceThisRunDidNotList(t *testing.T) {
 func TestAnUntouchedSourceIsNotRewritten(t *testing.T) {
 	directory := t.TempDir()
 	store := newTestStore(t, directory)
-	listingCache(t, store).Retain("occurrence-a", "stamp-1", testRef("session-a", "x"))
+	listingCache(t, store).Retain("occurrence-a", "stamp-1", testRef("session-a", "x"), nil)
 	store.Flush()
 	path := cacheFile(t, directory)
 	before, err := os.Stat(path)
