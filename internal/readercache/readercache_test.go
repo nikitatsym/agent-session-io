@@ -2,6 +2,7 @@ package readercache
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,7 +17,30 @@ const testSource = "source:sha256:0123456789abcdef"
 
 func newTestStore(t *testing.T, directory string) *Store {
 	t.Helper()
-	return Open(Settings{Dir: directory, Enabled: true})
+	return openBuild(directory, "")
+}
+
+func openBuild(directory string, build string) *Store {
+	return Open(Settings{
+		Dir:     directory,
+		Build:   func() (string, error) { return build, nil },
+		Enabled: true,
+	})
+}
+
+func TestAnUnknownBuildUsesNoCacheAndSaysWhy(t *testing.T) {
+	store := Open(Settings{
+		Dir:     t.TempDir(),
+		Build:   func() (string, error) { return "", errors.New("no executable") },
+		Enabled: true,
+	})
+	if _, found := store.ListingCache(testSource); found {
+		t.Fatal("a store without a known build handed out a cache")
+	}
+	diagnostics := store.Diagnostics()
+	if len(diagnostics) != 1 || !strings.Contains(diagnostics[0].String(), "no executable") {
+		t.Fatalf("diagnostics = %v", diagnostics)
+	}
 }
 
 func listingCache(t *testing.T, store *Store) sessionio.ListingCache {
@@ -146,6 +170,25 @@ func TestAnUnknownSchemaDiscardsTheWholeFile(t *testing.T) {
 		"sessionio.readercache/v0",
 	))
 	requireDiscarded(t, directory)
+}
+
+func TestAFileFromAnotherBuildIsReplacedWithoutAWarning(t *testing.T) {
+	directory := t.TempDir()
+	retainTwo(t, directory) // No build ID.
+	for _, build := range []string{"1.0 aaaa", "1.0 bbbb"} {
+		for _, known := range []bool{false, true} {
+			store := openBuild(directory, build)
+			cache := listingCache(t, store)
+			if _, _, found := cache.Lookup("occurrence-a", "stamp-1"); found != known {
+				t.Fatalf("build %q reused the record: %v, want %v", build, found, known)
+			}
+			cache.Retain("occurrence-a", "stamp-1", testRef("session-a", build), nil)
+			store.Flush()
+			if diagnostics := store.Diagnostics(); len(diagnostics) != 0 {
+				t.Fatalf("diagnostics = %v", diagnostics)
+			}
+		}
+	}
 }
 
 func TestATornRecordDiscardsTheWholeFile(t *testing.T) {

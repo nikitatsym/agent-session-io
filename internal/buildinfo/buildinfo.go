@@ -1,6 +1,12 @@
 package buildinfo
 
-import "runtime/debug"
+import (
+	"fmt"
+	"os"
+	"runtime/debug"
+
+	"github.com/nikitatsym/agent-session-io/internal/fileid"
+)
 
 var (
 	version        = "dev"
@@ -17,6 +23,24 @@ type Info struct {
 	Date           string `json:"date,omitempty"`
 	Dirty          bool   `json:"dirty"`
 	PackageManager string `json:"package_manager,omitempty"`
+}
+
+// Identity uses the version and commit, plus the executable's path and file stamp
+// when the commit is unknown or the build includes uncommitted changes.
+func (info Info) Identity() (string, error) {
+	identity := info.Version + " " + info.Commit
+	if info.Commit != "" && !info.Dirty {
+		return identity, nil
+	}
+	path, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("locate sessionio executable: %w", err)
+	}
+	stamp, err := fileid.Stamp(path)
+	if err != nil {
+		return "", fmt.Errorf("identify sessionio executable: %w", err)
+	}
+	return identity + " " + path + " " + stamp, nil
 }
 
 // Current returns linker-provided build data with Go build metadata as a

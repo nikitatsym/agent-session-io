@@ -58,9 +58,14 @@ func unwritableFile(path string, cause error) Diagnostic {
 	return Diagnostic{Path: path, Message: "could not write", Cause: cause}
 }
 
+var errOtherBuild = errors.New("another build wrote the cache file")
+
 // Settings selects the cache directory and whether the cache is used at all.
 type Settings struct {
-	Dir     string
+	Dir string
+	// Build identifies the running program. It must match the build that wrote a file,
+	// because different builds can list the same transcript differently.
+	Build   func() (string, error)
 	Enabled bool
 }
 
@@ -68,6 +73,7 @@ type Settings struct {
 type Store struct {
 	mutex       sync.Mutex
 	settings    Settings
+	build       string
 	sources     map[string]*sourceCache
 	diagnostics []Diagnostic
 }
@@ -77,7 +83,18 @@ func Open(settings Settings) *Store {
 	if settings.Dir == "" {
 		settings.Enabled = false
 	}
-	return &Store{settings: settings, sources: map[string]*sourceCache{}}
+	store := &Store{settings: settings, sources: map[string]*sourceCache{}}
+	if !settings.Enabled {
+		return store
+	}
+	build, err := settings.Build()
+	if err == nil {
+		store.build = build
+		return store
+	}
+	store.settings.Enabled = false
+	store.report(Diagnostic{Path: settings.Dir, Message: "did not use", Cause: err})
+	return store
 }
 
 // Enabled reports whether this store reads and writes cache files.
@@ -211,7 +228,7 @@ func (source *sourceCache) load() {
 		return
 	}
 	source.loaded = true
-	entries, err := readFile(source.path)
+	entries, err := readFile(source.path, source.store.build)
 	if err == nil {
 		source.entries = entries
 		return
@@ -219,7 +236,9 @@ func (source *sourceCache) load() {
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	source.store.report(discardedFile(source.path, err))
+	if !errors.Is(err, errOtherBuild) {
+		source.store.report(discardedFile(source.path, err))
+	}
 	// The retained file is unusable, so the next flush must replace it.
 	source.dirty = true
 }
@@ -244,6 +263,7 @@ func (source *sourceCache) flush() {
 		Schema: Schema,
 		Kind:   kindSource,
 		Source: source.id,
+		Build:  source.store.build,
 	})
 	for _, key := range keys {
 		records = append(records, source.entries[key])
@@ -259,13 +279,14 @@ type record struct {
 	Schema     string                `json:"schema"`
 	Kind       string                `json:"kind"`
 	Source     string                `json:"source,omitempty"`
+	Build      string                `json:"build,omitempty"`
 	Key        string                `json:"key,omitempty"`
 	Stamp      string                `json:"stamp,omitempty"`
 	Session    *sessionio.SessionRef `json:"session,omitempty"`
 	References []string              `json:"references,omitempty"`
 }
 
-func readFile(path string) (map[string]*record, error) {
+func readFile(path string, build string) (map[string]*record, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -301,6 +322,9 @@ func readFile(path string) (map[string]*record, error) {
 		if !header {
 			if decoded.Kind != kindSource {
 				return nil, fmt.Errorf("first record is a %q record", decoded.Kind)
+			}
+			if decoded.Build != build {
+				return nil, errOtherBuild
 			}
 			header = true
 			continue

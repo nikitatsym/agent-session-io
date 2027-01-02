@@ -61,7 +61,7 @@ nixpkgs no longer supports x86_64 macOS; Nix does not target Windows.
 Arbitrary source builds report `0-unstable-<revision>`, not a release tag;
 `version --json` also reports the full commit and Nix package ownership.
 For a source path without Git metadata, the version is `0-unstable-source`
-and the commit is `unknown`.
+and there is no commit.
 
 ```sh
 nix run github:nikitatsym/agent-session-io -- version
@@ -188,11 +188,11 @@ and regrouping. Runtime presence cannot be combined with `--since` or `--until`.
 `list`, shell completion, session-selector resolution, and `scan` use an
 advisory per-source cache. They can skip reopening a transcript if its size,
 modification time, and file identity are unchanged. For OMP, the same must hold
-for referenced blobs, artifacts, and agent outputs. The cache never
-changes an output byte: an absent, stale, corrupt, or unwritable cache only
-costs the source read it could not save. A cache file that cannot be parsed is
-discarded whole and reported on stderr as a human diagnostic. Runtime presence
-(`--current`) is never cached.
+for referenced blobs, artifacts, and agent outputs. The reader reopens a transcript if its cache entry is missing
+or stale. It ignores cache files with a different `sessionio` build ID.
+If the reader cannot parse a cache file, it discards the entire file and
+reports the problem on stderr. An unwritable cache does not prevent listing.
+Runtime presence (`--current`) is never cached.
 
 The cache directory is the platform user cache directory unless
 `SESSIONIO_CACHE_DIR` or a `[cache]` section names another one:

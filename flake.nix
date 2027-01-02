@@ -7,7 +7,7 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      revision = self.rev or self.dirtyRev or "unknown";
+      revision = self.rev or self.dirtyRev or "";
       shortRevision = self.shortRev or self.dirtyShortRev or "source";
       dirty = !self ? rev && self ? dirtyRev;
       version = "0-unstable-${shortRevision}";

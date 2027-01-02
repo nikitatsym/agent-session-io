@@ -651,8 +651,7 @@ func (adapter *Adapter) listingStamp(occurrence occurrence) (string, bool) {
 	stamp, err := fileid.Stamp(filepath.Join(adapter.home, filepath.FromSlash(occurrence.relative)))
 	switch {
 	case err == nil:
-		// Bump messages= when the last_message_at predicate changes so cached listings recompute.
-		return "messages=2;rollout=" + stamp, true
+		return stamp, true
 	default:
 		return "", false
 	}

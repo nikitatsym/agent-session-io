@@ -1,6 +1,30 @@
 package buildinfo
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestIdentityNamesTheExecutableUnlessTheCommitIsEnough(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for info, named := range map[Info]bool{
+		{Version: "1.0", Commit: "aaaa"}:              false,
+		{Version: "1.0", Commit: "aaaa", Dirty: true}: true,
+		{Version: "1.0"}:                              true,
+	} {
+		identity, err := info.Identity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(identity, "1.0 "+info.Commit) || strings.Contains(identity, executable) != named {
+			t.Errorf("identity of %+v = %q", info, identity)
+		}
+	}
+}
 
 func TestCurrentUsesLinkerValues(t *testing.T) {
 	previousVersion, previousCommit, previousDate := version, commit, date

@@ -86,6 +86,7 @@ func newRoot(info buildinfo.Info, options rootOptions) *cobra.Command {
 		if err != nil {
 			return nil, nil, err
 		}
+		settings.cache.Build = info.Identity
 		store := readercache.Open(settings.cache)
 		caches = append(caches, store)
 		registry, err := options.newRegistry(settings.sources, store)

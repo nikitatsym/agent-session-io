@@ -75,6 +75,7 @@ func (fixture *cacheFixture) list() []sessionio.SessionRef {
 	fixture.t.Helper()
 	store := readercache.Open(readercache.Settings{
 		Dir:     fixture.directory,
+		Build:   func() (string, error) { return "test", nil },
 		Enabled: true,
 	})
 	adapter, err := New(Config{
