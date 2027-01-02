@@ -2,8 +2,6 @@ package omp
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -70,15 +68,8 @@ func TestReadIgnoresTranscriptsDeletedAfterDiscovery(t *testing.T) {
 	root := t.TempDir()
 	writeFixture(t, root, "sessions/a/kept.jsonl", `{"type":"session","version":3,"id":"kept"}`+"\n")
 	known, err := fixtureAdapter(t, root).refreshLineage(context.Background(), []string{"sessions/a/deleted.jsonl", "sessions/a/kept.jsonl"})
-	if err != nil || len(known.transcripts) != 1 || len(known.sessions["kept"]) != 1 {
-		t.Fatalf("lineage = %+v, %v, want only kept", known, err)
-	}
-}
-
-func TestFailedCloseAfterTheHeaderIsAnError(t *testing.T) {
-	read := fmt.Errorf("observe record 1: %w", errHeaderRead)
-	if !onlyHeaderRead(read) || onlyHeaderRead(errors.Join(read, os.ErrClosed)) || onlyHeaderRead(os.ErrClosed) {
-		t.Fatal("only the header signal without a close error ends the read successfully")
+	if err != nil || known.OnlyOther("kept", "") == "" {
+		t.Fatalf("lineage = %+v, error = %v, want a unique match for kept", known, err)
 	}
 }
 

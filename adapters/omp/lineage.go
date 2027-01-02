@@ -3,82 +3,41 @@ package omp
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
 	sessionio "github.com/nikitatsym/agent-session-io"
-	"github.com/nikitatsym/agent-session-io/internal/fileid"
+	"github.com/nikitatsym/agent-session-io/internal/lineage"
 )
 
-// A path identifies one transcript, but copies can share a native ID.
-type lineage struct {
-	transcripts map[string]identity
-	sessions    map[string][]sessionio.SessionID
-}
-
-type identity struct {
-	stamp    string
-	nativeID string // Empty until the transcript has a complete session header.
-	session  sessionio.SessionID
-}
-
-func newLineage(transcripts map[string]identity) *lineage {
-	known := &lineage{transcripts: transcripts, sessions: make(map[string][]sessionio.SessionID, len(transcripts))}
-	for _, transcript := range transcripts {
-		if transcript.nativeID != "" {
-			known.sessions[transcript.nativeID] = append(known.sessions[transcript.nativeID], transcript.session)
-		}
+func (adapter *Adapter) refreshLineage(ctx context.Context, relatives []string) (*lineage.Index, error) {
+	paths := make([]string, len(relatives))
+	for position, relative := range relatives {
+		paths[position] = filepath.Join(adapter.root, filepath.FromSlash(relative))
 	}
-	return known
-}
-
-// A caller can keep a session reference while parents appear, change, or disappear.
-func (adapter *Adapter) refreshLineage(ctx context.Context, paths []string) (*lineage, error) {
-	adapter.mu.RLock()
-	known := adapter.lineage
-	adapter.mu.RUnlock()
-	transcripts := make(map[string]identity, len(paths))
-	changed := len(paths) != len(known.transcripts)
-	for _, relative := range paths {
-		path := filepath.Join(adapter.root, filepath.FromSlash(relative))
-		transcript, found := known.transcripts[path]
-		stamp, err := fileid.Stamp(path)
-		if errors.Is(err, os.ErrNotExist) {
-			// Deleted after discovery.
-			changed = true
-			continue
-		}
+	known, err := adapter.lineage.Load().Refresh(paths, func(position int) (string, error) {
+		stamp, err := adapter.transcriptStamp(relatives[position])
 		if err != nil {
-			return nil, adapter.readerError("read", "", adapter.locator(relative), err)
+			return "", adapter.readerError("read", "", adapter.locator(relatives[position]), err)
 		}
-		if !found || transcript.stamp != stamp {
-			changed = true
-			transcript = identity{stamp: stamp}
-			state, err := adapter.open(ctx, relative, stamp, true)
-			if err != nil {
-				return nil, err
-			}
-			if state != nil {
-				transcript.nativeID, transcript.session = state.session.NativeID, state.session.ID
-			}
+		return stamp, nil
+	}, func(position int, stamp string) (lineage.Session, error) {
+		state, err := adapter.open(ctx, relatives[position], stamp, true)
+		if err != nil || state == nil {
+			return lineage.Session{Stamp: stamp}, err
 		}
-		transcripts[path] = transcript
+		return lineage.Session{Stamp: stamp, NativeID: state.session.NativeID, ID: state.session.ID}, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if !changed {
-		return known, nil
-	}
-	known = newLineage(transcripts)
-	adapter.mu.Lock()
-	adapter.lineage = known
-	adapter.mu.Unlock()
+	adapter.lineage.Store(known)
 	return known, nil
 }
 
 // A scan reuses the stored parent relations if the revision matches.
-func (known *lineage) resolve(ref *sessionio.SessionRef) (forkParent sessionio.SessionID, unknownPaths int) {
+func resolveParents(known *lineage.Index, ref *sessionio.SessionRef) (forkParent sessionio.SessionID, unknownPaths int) {
 	revision := sha256.New()
 	_, _ = io.WriteString(revision, string(ref.DiscoveryRevision))
 	for index := range ref.Native.Relationships {
@@ -87,7 +46,7 @@ func (known *lineage) resolve(ref *sessionio.SessionRef) (forkParent sessionio.S
 			if !filepath.IsAbs(path) {
 				path = filepath.Join(ref.Occurrence.Locator.File.Root, filepath.FromSlash(path))
 			}
-			if nativeID := known.transcripts[filepath.Clean(path)].nativeID; nativeID != "" {
+			if nativeID := known.NativeID(filepath.Clean(path)); nativeID != "" {
 				hint.TargetNativeID = nativeID
 			} else {
 				unknownPaths++
@@ -95,24 +54,10 @@ func (known *lineage) resolve(ref *sessionio.SessionRef) (forkParent sessionio.S
 		}
 		_, _ = io.WriteString(revision, "\x00"+string(hint.Kind)+"\x00"+hint.TargetNativeID)
 		if hint.Kind == sessionio.NativeRelationshipKindForkParent {
-			forkParent = known.onlyOther(hint.TargetNativeID, ref.ID)
+			forkParent = known.OnlyOther(hint.TargetNativeID, ref.ID)
 		}
 	}
 	_, _ = io.WriteString(revision, "\x00"+string(forkParent))
 	ref.DiscoveryRevision = revisionToken(revision)
 	return forkParent, unknownPaths
-}
-
-func (known *lineage) onlyOther(nativeID string, self sessionio.SessionID) sessionio.SessionID {
-	var only sessionio.SessionID
-	for _, id := range known.sessions[nativeID] {
-		if id == self {
-			continue
-		}
-		if only != "" {
-			return ""
-		}
-		only = id
-	}
-	return only
 }

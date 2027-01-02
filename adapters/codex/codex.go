@@ -14,11 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 	sessionio "github.com/nikitatsym/agent-session-io"
 	"github.com/nikitatsym/agent-session-io/internal/fileid"
+	"github.com/nikitatsym/agent-session-io/internal/lineage"
 	"github.com/nikitatsym/agent-session-io/internal/sourceio"
 )
 
@@ -52,6 +54,7 @@ type Adapter struct {
 	maxRecordBytes int64
 	sourceID       sessionio.SourceID
 	cache          sessionio.ListingCache
+	lineage        atomic.Pointer[lineage.Index]
 }
 
 // New constructs an adapter and resolves an empty home once.
@@ -79,6 +82,7 @@ func New(config Config) (*Adapter, error) {
 		maxRecordBytes: config.MaxRecordBytes,
 		sourceID:       sessionio.SourceID(sourceio.DerivedID("source", string(sessionio.HarnessCodex), absHome)),
 	}
+	adapter.lineage.Store(lineage.New(nil))
 	if config.Cache != nil {
 		if listing, found := config.Cache.ListingCache(string(adapter.sourceID)); found {
 			adapter.cache = listing
@@ -163,27 +167,24 @@ func (adapter *Adapter) Sessions(ctx context.Context, request sessionio.SessionR
 	}
 	occurrences := discovery.occurrences
 	refs := make([]sessionio.SessionRef, 0, len(occurrences))
+	rollouts := make(map[string]lineage.Session, len(occurrences))
 	for _, occurrence := range occurrences {
-		key := string(adapter.occurrenceID(occurrence))
-		stamp, stamped := adapter.listingStamp(occurrence)
-		if stamped && adapter.cache != nil {
-			if cached, _, found := adapter.cache.Lookup(key, stamp); found {
-				refs = append(refs, cached)
-				continue
-			}
-		}
-		ref, err := adapter.readSessionRef(ctx, occurrence)
+		ref, stamp, err := adapter.listSession(ctx, occurrence)
 		if err != nil {
 			return nil, err
 		}
-		if ref == nil {
-			continue
+		rollout := lineage.Session{Stamp: stamp}
+		if ref != nil {
+			refs = append(refs, *ref)
+			rollout.NativeID, rollout.ID = ref.NativeID, ref.ID
 		}
-		if stamped && adapter.cache != nil {
-			adapter.cache.Retain(key, stamp, *ref, nil)
-		}
-		refs = append(refs, *ref)
+		rollouts[occurrence.relative] = rollout
 	}
+	known := lineage.New(rollouts)
+	for index := range refs {
+		resolveForkParent(known, &refs[index])
+	}
+	adapter.lineage.Store(known)
 	index := 0
 	return sessionio.NewStream(func(ctx context.Context) (sessionio.SessionRef, error) {
 		if err := contextError(ctx); err != nil {
@@ -198,6 +199,27 @@ func (adapter *Adapter) Sessions(ctx context.Context, request sessionio.SessionR
 	}, func() error { return nil })
 }
 
+// A growing rollout may not have a complete metadata record yet.
+func (adapter *Adapter) listSession(ctx context.Context, occurrence occurrence) (*sessionio.SessionRef, string, error) {
+	key := string(adapter.occurrenceID(occurrence))
+	// A stamp failure rules out cache reuse, not a direct read.
+	stamp, stampErr := adapter.listingStamp(occurrence)
+	cached := stampErr == nil && adapter.cache != nil
+	if cached {
+		if ref, _, found := adapter.cache.Lookup(key, stamp); found {
+			return &ref, stamp, nil
+		}
+	}
+	ref, err := adapter.readSessionRef(ctx, occurrence)
+	if err != nil {
+		return nil, "", err
+	}
+	if cached && ref != nil {
+		adapter.cache.Retain(key, stamp, *ref, nil)
+	}
+	return ref, stamp, nil
+}
+
 // Read streams every complete native record for a previously listed occurrence.
 func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) (sessionio.Stream[sessionio.ReadItem], error) {
 	if adapter == nil {
@@ -206,7 +228,7 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
-	occurrence, err := adapter.occurrenceFromSession(session)
+	occurrence, occurrences, err := adapter.occurrenceFromSession(session)
 	if err != nil {
 		return nil, err
 	}
@@ -239,12 +261,16 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 	)
 	fresh.LastMessageAt = metadata.lastMessageAt
 	fresh.Diagnostics = append(fresh.Diagnostics, metadata.diagnostics...)
-	branchParent, err := adapter.branchParent(ctx, fresh)
-	if err != nil {
-		return nil, errors.Join(
-			adapter.error("read", string(fresh.ID), nil, err),
-			generation.Close(),
-		)
+	var branchParent sessionio.SessionID
+	if forkTarget(fresh) != "" {
+		known, err := adapter.refreshLineage(ctx, occurrences)
+		if err != nil {
+			return nil, errors.Join(
+				adapter.error("read", string(fresh.ID), nil, err),
+				generation.Close(),
+			)
+		}
+		branchParent = resolveForkParent(known, &fresh)
 	}
 	state := &readState{
 		adapter:           adapter,
@@ -258,42 +284,6 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 		branchParent:      branchParent,
 	}
 	return sessionio.NewStream(state.next, generation.Close)
-}
-
-func (adapter *Adapter) branchParent(ctx context.Context, session sessionio.SessionRef) (sessionio.SessionID, error) {
-	var target string
-	for _, hint := range session.Native.Relationships {
-		if hint.Kind == sessionio.NativeRelationshipKindForkParent {
-			target = hint.TargetNativeID
-			break
-		}
-	}
-	if target == "" {
-		return "", nil
-	}
-	stream, err := adapter.Sessions(ctx, sessionio.SessionRequest{})
-	if err != nil {
-		return "", err
-	}
-	defer stream.Close()
-	var found sessionio.SessionID
-	for {
-		candidate, err := stream.Next(ctx)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return "", err
-		}
-		if candidate.NativeID != target {
-			continue
-		}
-		if found != "" {
-			return "", nil
-		}
-		found = candidate.ID
-	}
-	return found, nil
 }
 
 type observedHeader struct {
@@ -310,7 +300,7 @@ func (adapter *Adapter) sessionRef(
 ) sessionio.SessionRef {
 	locator := adapter.baseLocator(occurrence)
 	occurrenceID := adapter.occurrenceID(occurrence)
-	ref := sessionio.SessionRef{ID: sessionio.SessionID(sourceio.DerivedID("session", string(occurrenceID), meta.ID)), NativeID: meta.ID, DiscoveryRevision: discoveryRevision, Occurrence: sessionio.SourceOccurrence{ID: occurrenceID, SourceID: adapter.sourceID, Harness: sessionio.HarnessCodex, Locator: sessionio.SourceLocator{Kind: sessionio.LocatorKindFile, File: &locator}}, CreatedAt: timestamp, Native: meta.native()}
+	ref := sessionio.SessionRef{ID: adapter.sessionID(occurrence, meta.ID), NativeID: meta.ID, DiscoveryRevision: discoveryRevision, Occurrence: sessionio.SourceOccurrence{ID: occurrenceID, SourceID: adapter.sourceID, Harness: sessionio.HarnessCodex, Locator: sessionio.SourceLocator{Kind: sessionio.LocatorKindFile, File: &locator}}, CreatedAt: timestamp, Native: meta.native()}
 	if meta.SessionID == "" {
 		ref.Diagnostics = append(ref.Diagnostics, diagnostic("codex_legacy_missing_session_id", "legacy Codex metadata has no session_id; using id", nil))
 	}
@@ -622,22 +612,23 @@ func tailMode(active bool) sourceio.TailMode {
 	return sourceio.TailModeFinal
 }
 
-func (adapter *Adapter) occurrenceFromSession(session sessionio.SessionRef) (occurrence, error) {
+// The fork and its possible parents must come from the same discovery pass.
+func (adapter *Adapter) occurrenceFromSession(session sessionio.SessionRef) (occurrence, []occurrence, error) {
 	locator := session.Occurrence.Locator
 	if !sourceio.Owns(session.Occurrence, adapter.sourceID, sessionio.HarnessCodex, adapter.home) {
-		return occurrence{}, adapter.error("read", string(session.ID), &locator, errors.New("session does not belong to this Codex home"))
+		return occurrence{}, nil, adapter.error("read", string(session.ID), &locator, errors.New("session does not belong to this Codex home"))
 	}
 	relative := filepath.ToSlash(session.Occurrence.Locator.File.Path)
 	discovery, err := adapter.discover()
 	if err != nil {
-		return occurrence{}, adapter.error("read", string(session.ID), &locator, err)
+		return occurrence{}, nil, adapter.error("read", string(session.ID), &locator, err)
 	}
 	for _, candidate := range discovery.occurrences {
 		if candidate.relative == relative {
-			return candidate, nil
+			return candidate, discovery.occurrences, nil
 		}
 	}
-	return occurrence{}, adapter.error("read", string(session.ID), &locator, errors.New("session occurrence is not a readable rollout"))
+	return occurrence{}, nil, adapter.error("read", string(session.ID), &locator, errors.New("session occurrence is not a readable rollout"))
 }
 
 // occurrenceID is the stable identity of one observed rollout container.
@@ -645,16 +636,12 @@ func (adapter *Adapter) occurrenceID(occurrence occurrence) sessionio.Occurrence
 	return sessionio.OccurrenceID(sourceio.DerivedID("occurrence", string(adapter.sourceID), adapter.home, occurrence.relative))
 }
 
-// listingStamp identifies the exact container bytes one listing record was read
-// from. An occurrence that cannot be stamped is always listed from the source.
-func (adapter *Adapter) listingStamp(occurrence occurrence) (string, bool) {
-	stamp, err := fileid.Stamp(filepath.Join(adapter.home, filepath.FromSlash(occurrence.relative)))
-	switch {
-	case err == nil:
-		return stamp, true
-	default:
-		return "", false
-	}
+func (adapter *Adapter) sessionID(occurrence occurrence, nativeID string) sessionio.SessionID {
+	return sessionio.SessionID(sourceio.DerivedID("session", string(adapter.occurrenceID(occurrence)), nativeID))
+}
+
+func (adapter *Adapter) listingStamp(occurrence occurrence) (string, error) {
+	return fileid.Stamp(filepath.Join(adapter.home, filepath.FromSlash(occurrence.relative)))
 }
 
 func (adapter *Adapter) discoveryRevisionAt(

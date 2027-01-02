@@ -361,9 +361,16 @@ capture with codec `zstd`, decoded framing, and a physical-container SHA-256
 revision. A plain sibling wins over a compressed sibling.
 Codex metadata preserves separate session identity, fork and control-parent
 hints, agent metadata, and history bounds.
-Session listing decodes only the first complete metadata record; full
-container validation and malformed-interior detection occur when that
-occurrence is read.
+
+The reader links a fork to its parent only if exactly one other session in
+that Codex home has the parent's native ID. The fork's discovery revision
+changes when the link appears, disappears, or points to a different session.
+Resolving the parent requires only the first record of each other rollout.
+
+An uncached listing decodes every complete record. The first must contain
+session metadata. The reader checks later records for the last message time.
+Malformed JSON or a decompression error stops the listing. A successful listing
+does not guarantee that every record can be projected when read.
 
 ### Codex rollout projection
 

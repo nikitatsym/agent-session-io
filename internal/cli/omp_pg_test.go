@@ -54,6 +54,13 @@ func (fixture *scanFixture) parentRelations(root string, generation int64, nativ
 	return relations
 }
 
+func (fixture *scanFixture) checkReuse(step string, record scanRecord, read, reused int64) {
+	fixture.t.Helper()
+	if record.Retention.SessionsRead != read || record.Retention.SessionsReused != reused {
+		fixture.t.Errorf("%s: read %d and reused %d sessions, want %d and %d", step, record.Retention.SessionsRead, record.Retention.SessionsReused, read, reused)
+	}
+}
+
 func TestOMPScanRereadsSessionsWhoseParentsChange(t *testing.T) {
 	fixture, root := ompScanFixture(t)
 	transcript := func(relative string) string { return filepath.Join(root, "sessions", filepath.FromSlash(relative)) }
@@ -118,9 +125,7 @@ func TestOMPScanRereadsSessionsWhoseParentsChange(t *testing.T) {
 				t.Errorf("%s: parents of %s = %q, want %q", step.name, id, got, want)
 			}
 		}
-		if record.Retention.SessionsRead != step.read || record.Retention.SessionsReused != step.reused {
-			t.Errorf("%s: read %d and reused %d sessions, want %d and %d", step.name, record.Retention.SessionsRead, record.Retention.SessionsReused, step.read, step.reused)
-		}
+		fixture.checkReuse(step.name, record, step.read, step.reused)
 	}
 }
 

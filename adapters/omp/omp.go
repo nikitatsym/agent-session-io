@@ -21,6 +21,7 @@ import (
 
 	sessionio "github.com/nikitatsym/agent-session-io"
 	"github.com/nikitatsym/agent-session-io/internal/fileid"
+	"github.com/nikitatsym/agent-session-io/internal/lineage"
 	"github.com/nikitatsym/agent-session-io/internal/sourceio"
 )
 
@@ -43,8 +44,7 @@ type Adapter struct {
 	maxRecordBytes int64
 	sourceID       sessionio.SourceID
 	cache          sessionio.ListingCache
-	mu             sync.RWMutex
-	lineage        *lineage
+	lineage        atomic.Pointer[lineage.Index]
 }
 
 func New(config Config) (*Adapter, error) {
@@ -63,7 +63,8 @@ func New(config Config) (*Adapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("omp: resolve agent directory: %w", err)
 	}
-	adapter := &Adapter{root: root, maxRecordBytes: config.MaxRecordBytes, sourceID: sessionio.SourceID(sourceio.DerivedID("source", "omp", root)), lineage: newLineage(nil)}
+	adapter := &Adapter{root: root, maxRecordBytes: config.MaxRecordBytes, sourceID: sessionio.SourceID(sourceio.DerivedID("source", "omp", root))}
+	adapter.lineage.Store(lineage.New(nil))
 	if config.Cache != nil {
 		adapter.cache, _ = config.Cache.ListingCache(string(adapter.sourceID))
 	}
@@ -243,26 +244,24 @@ func (adapter *Adapter) Sessions(ctx context.Context, request sessionio.SessionR
 		}
 	}
 	refs := make([]sessionio.SessionRef, 0, len(paths))
-	transcripts := make(map[string]identity, len(paths))
+	transcripts := make(map[string]lineage.Session, len(paths))
 	for _, listed := range listings {
-		transcript := identity{stamp: listed.stamp}
+		transcript := lineage.Session{Stamp: listed.stamp}
 		if listed.ref != nil {
 			refs = append(refs, *listed.ref)
-			transcript.nativeID, transcript.session = listed.ref.NativeID, listed.ref.ID
+			transcript.NativeID, transcript.ID = listed.ref.NativeID, listed.ref.ID
 		}
 		transcripts[filepath.Join(adapter.root, filepath.FromSlash(listed.relative))] = transcript
 	}
-	known := newLineage(transcripts)
+	known := lineage.New(transcripts)
 	for index := range refs {
 		ref := &refs[index]
-		_, unknownPaths := known.resolve(ref)
+		_, unknownPaths := resolveParents(known, ref)
 		for range unknownPaths {
 			ref.Diagnostics = append(ref.Diagnostics, diagnostic("omp_session_parent_unresolved", "opaque session parent path is not a discovered transcript", ref.Occurrence.Locator, nil))
 		}
 	}
-	adapter.mu.Lock()
-	adapter.lineage = known
-	adapter.mu.Unlock()
+	adapter.lineage.Store(known)
 	return values(refs)
 }
 
@@ -358,14 +357,6 @@ type recordMeta struct {
 	locator sessionio.SourceLocator
 }
 
-var errHeaderRead = errors.New("OMP session header read")
-
-// A failed close is joined to the error that ended the read.
-func onlyHeaderRead(err error) bool {
-	var joined interface{ Unwrap() []error }
-	return errors.Is(err, errHeaderRead) && !errors.As(err, &joined)
-}
-
 type readState struct {
 	adapter          *Adapter
 	session          sessionio.SessionRef
@@ -436,7 +427,7 @@ func (adapter *Adapter) open(ctx context.Context, relative, stamp string, header
 			diagnostics = append(diagnostics, dates...)
 			title = value.Title
 			if headerOnly {
-				return errHeaderRead
+				return lineage.ErrHeaderRead
 			}
 			return nil
 		}
@@ -478,7 +469,7 @@ func (adapter *Adapter) open(ctx context.Context, relative, stamp string, header
 		}
 		return nil
 	}})
-	if onlyHeaderRead(err) {
+	if lineage.OnlyHeaderRead(err) {
 		return state, nil
 	}
 	if err != nil {
@@ -541,7 +532,7 @@ func (adapter *Adapter) Read(ctx context.Context, session sessionio.SessionRef) 
 	if err != nil {
 		return nil, errors.Join(err, state.generation.Close())
 	}
-	state.branchTarget, _ = known.resolve(&state.session)
+	state.branchTarget, _ = resolveParents(known, &state.session)
 	return sessionio.NewStream(state.next, state.generation.Close)
 }
 
