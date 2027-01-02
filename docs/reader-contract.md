@@ -449,17 +449,35 @@ observations. Image content keeps the native external reference; missing blobs
 are unavailable with an explicit missing-external-payload limitation.
 For tool artifacts (`artifact://<N>`) and agent outputs (`agent://<ID>`), the
 reader searches the session's artifact directory, then enclosing artifact
-directories, stopping at the first directory with a match. Other references,
-such as `local://<N>.log`, remain text; the reader does not look for their files.
+directories. It stops at the first directory with a match.
+
+OMP saves full tool outputs as `local/<N>.log` in the root session's directory.
+Subagents share that directory and can also store unrelated files there.
+A mention of `local://<N>.log` alone does not trigger a lookup. The reader
+looks for the file in two cases:
+
+- A tool result, background job, user shell command, or nested tool call has a
+  decimal string `artifactId` in `meta.truncation`, `meta.limits.columnTruncated`,
+  or `meta.minimized`. If the record names `artifact://<N>` but not
+  `local://<N>.log`, the ID refers to that artifact instead.
+- An `async-result` message or a result of the `wait` tool contains a whole line
+  `Full output: local://<N>.log` or `Output: local://<N>.log`. The reader
+  cannot distinguish a line printed by the job from one added by OMP. Either
+  can cause the reader to import the named file from the same session.
+
+The external observation's native key is `local://<N>.log`, even if the record
+contains only the ID. Other records in the transcript that mention the same
+output also carry its external payload limitation.
+
 The catalog's external snapshots retain available bytes and provenance across
 state export/import and source deletion;
 missing references do not create an observation. A payload above the record
 limit is neither read nor emitted; its referencing observation carries an
 oversized-external-payload limitation, and an image naming it is unavailable.
 
-The discovery revision tracks which files `blob:`, `artifact://`, and `agent://`
-references resolve to, plus the size, modification time, and identity of each
-file and the transcript. It also tracks the native IDs that fork and control
+The discovery revision tracks the files the reader finds for these references
+and the size, modification time, and identity of each file and the transcript.
+It also tracks the native IDs that fork and control
 parent paths resolve to. For forks, the revision changes when the parent ID
 gains or loses a unique match among other sessions, or when a different session
 becomes that match.

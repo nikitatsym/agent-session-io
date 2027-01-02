@@ -89,7 +89,8 @@ func TestListingTracksOnlyReferencedPayloads(t *testing.T) {
 	}
 	writeFixture(t, root, "sessions/a/image.jsonl", `{"type":"session","version":3,"id":"image"}`+"\n"+message(fmt.Sprintf(`[{"type":"image","data":"blob:sha256:%s"}]`, filepath.Base(blob))))
 	writeFixture(t, root, "sessions/a/parent.jsonl", `{"type":"session","version":3,"id":"parent"}`+"\n")
-	writeFixture(t, root, "sessions/a/parent/child.jsonl", `{"type":"session","version":3,"id":"child"}`+"\n"+message(`"artifact://2 and agent://Peer"`))
+	writeFixture(t, root, "sessions/a/parent/child.jsonl", `{"type":"session","version":3,"id":"child"}`+"\n"+message(`"artifact://2 and agent://Peer, not local://9.log"`)+
+		toolResult("spill", "[Use local://4.log for the rest]", `{"meta":{"truncation":{"artifactId":"4"}}}`)+"\n")
 	adapter, cache := cachedAdapter(t, root)
 	before := sessions(t, adapter)
 
@@ -119,6 +120,11 @@ func TestListingTracksOnlyReferencedPayloads(t *testing.T) {
 		{"second agent output appears", func() { writeFixture(t, root, "sessions/a/parent/Peer.json", "{}") }, "child"},
 		{"agent output changes", func() { writeFixture(t, root, "sessions/a/parent/Peer.md", "longer output") }, "child"},
 		{"agent output disappears", func() { remove("sessions/a/parent/Peer.md") }, "child"},
+		{"file mentioned only in prose appears", func() { writeFixture(t, root, "sessions/a/parent/local/9.log", "notes") }, ""},
+		{"spilled output appears", func() { writeFixture(t, root, "sessions/a/parent/local/4.log", "full") }, "child"},
+		{"spilled output changes", func() { writeFixture(t, root, "sessions/a/parent/local/4.log", "full and longer") }, "child"},
+		{"same number appears outside the shared directory", func() { writeFixture(t, root, "sessions/a/parent/child/local/4.log", "own") }, ""},
+		{"spilled output disappears", func() { remove("sessions/a/parent/local/4.log") }, "child"},
 	} {
 		cache.retained = 0
 		step.change()

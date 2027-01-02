@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -25,6 +26,11 @@ const truncationNotice = "[Session persistence truncated large content]"
 
 var blobPattern = regexp.MustCompile(`^blob:sha256:([0-9a-f]{64})$`)
 var artifactPattern = regexp.MustCompile(`(?:artifact://([0-9]+)|agent://([A-Za-z0-9_.-]+))`)
+
+// Combining this with artifactPattern would lose the shared "a" prefix and slow the search.
+var spillPattern = regexp.MustCompile(`local://([0-9]+)\.log\b`)
+
+var reportPattern = regexp.MustCompile(`(?m)^(?:Full output|Output): local://([0-9]+)\.log$`)
 
 type externalPayload struct {
 	reference string
@@ -39,23 +45,30 @@ type externalPayload struct {
 
 // A JSON \u00XX escape can hide any character in a reference prefix.
 func mayRefer(data []byte) bool {
-	for _, hint := range [][]byte{[]byte("blob:"), []byte("artifact:"), []byte("agent:"), []byte(`\u00`)} {
+	for _, hint := range [][]byte{[]byte("blob:"), []byte("agent:"), []byte("utput: local:"), []byte(`\u00`)} {
 		if bytes.Contains(data, hint) {
 			return true
 		}
 	}
-	return false
+	for {
+		_, after, found := bytes.Cut(data, []byte("artifact"))
+		if !found || bytes.HasPrefix(after, []byte(":")) || bytes.HasPrefix(after, []byte("Id")) {
+			return found
+		}
+		data = after
+	}
 }
 
 func (state *readState) indexExternal(data []byte, transcript string) error {
 	if !mayRefer(data) {
 		return nil
 	}
-	return walkRecord(data, func(text string) error {
-		refs, err := nativeReferences(text)
-		if err != nil {
-			return err
-		}
+	record, err := decodeRecord(data)
+	if err != nil {
+		return err
+	}
+	named := map[string]bool{}
+	acquire := func(refs []nativeReference) error {
 		for _, ref := range refs {
 			if state.referenced[ref.text] {
 				continue
@@ -83,6 +96,10 @@ func (state *readState) indexExternal(data []byte, transcript string) error {
 						return err
 					}
 				}
+			} else if ref.spill != "" {
+				if err := state.acquireExternal(ref.text, candidates[0], "artifact", "text/plain", ""); err != nil {
+					return err
+				}
 			} else {
 				if len(candidates) > 1 {
 					return fmt.Errorf("ambiguous OMP artifact reference %s", ref.text)
@@ -97,17 +114,39 @@ func (state *readState) indexExternal(data []byte, transcript string) error {
 			}
 		}
 		return nil
-	})
+	}
+	if err := walkStrings(record, func(text string) error {
+		refs, err := nativeReferences(text)
+		if err != nil {
+			return err
+		}
+		for _, ref := range refs {
+			named[ref.text] = true
+		}
+		// A local:// link alone may point to an agent's own file rather than tool output.
+		return acquire(slices.DeleteFunc(refs, func(ref nativeReference) bool { return ref.spill != "" }))
+	}); err != nil {
+		return err
+	}
+	return acquire(spilledOutputs(record, named))
 }
 
 // A local artifact can replace a shared one without a change to the transcript.
 func (adapter *Adapter) locate(transcript string, ref nativeReference, revision hash.Hash) ([]string, error) {
-	paths := []string{"blobs/" + ref.blob}
-	if ref.blob == "" {
-		var err error
-		if paths, err = adapter.artifactPaths(transcript, ref); err != nil {
-			return nil, err
-		}
+	var paths []string
+	var err error
+	switch {
+	case ref.blob != "":
+		paths = []string{"blobs/" + ref.blob}
+	case ref.spill != "":
+		// All subagents of a root session share its local/.
+		directories := artifactDirectories(transcript)
+		paths = []string{directories[len(directories)-1] + "/local/" + ref.spill + ".log"}
+	default:
+		paths, err = adapter.artifactPaths(transcript, ref)
+	}
+	if err != nil {
+		return nil, err
 	}
 	_, _ = io.WriteString(revision, "\x00"+ref.text)
 	for _, path := range paths {
@@ -150,6 +189,7 @@ type nativeReference struct {
 	blob     string
 	artifact string
 	agent    string
+	spill    string
 }
 
 // nativeReferences is the single parser for acquisition and limitation attachment, so both agree on reference boundaries.
@@ -160,6 +200,9 @@ func nativeReferences(text string) ([]nativeReference, error) {
 			return nil, fmt.Errorf("malformed OMP blob reference %q", text)
 		}
 		return []nativeReference{{text: text, blob: match[1]}}, nil
+	}
+	if !strings.Contains(text, "://") {
+		return nil, nil
 	}
 	var refs []nativeReference
 	for _, match := range artifactPattern.FindAllStringSubmatch(text, -1) {
@@ -174,6 +217,9 @@ func nativeReferences(text string) ([]nativeReference, error) {
 		}
 		refs = append(refs, nativeReference{text: "agent://" + agent, agent: agent})
 	}
+	for _, match := range spillPattern.FindAllStringSubmatch(text, -1) {
+		refs = append(refs, nativeReference{text: match[0], spill: match[1]})
+	}
 	return refs, nil
 }
 
@@ -185,15 +231,87 @@ func artifactDirectories(transcript string) []string {
 	return result
 }
 
-func walkRecord(data []byte, visit func(string) error) error {
+func decodeRecord(data []byte) (any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	// Scanning strings must not reject valid JSON numbers outside the float64 range.
 	decoder.UseNumber()
 	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return err
+	err := decoder.Decode(&value)
+	return value, err
+}
+
+// The same artifactId can name an artifact:// log or a local:// log.
+func spilledOutputs(record any, named map[string]bool) []nativeReference {
+	var spills []nativeReference
+	for _, number := range append(outputNumbers(record), reportNumbers(record)...) {
+		text := "local://" + number + ".log"
+		if named[text] || !named["artifact://"+number] {
+			spills = append(spills, nativeReference{text: text, spill: number})
+		}
 	}
-	return walkStrings(value, visit)
+	return spills
+}
+
+func outputNumbers(record any) []string {
+	var numbers []string
+	add := func(value any) {
+		if number, ok := value.(string); ok && number != "" && strings.Trim(number, "0123456789") == "" {
+			numbers = append(numbers, number)
+		}
+	}
+	output := func(meta any) {
+		visitField(meta, add, "truncation", "artifactId")
+		visitField(meta, add, "limits", "columnTruncated", "artifactId")
+		visitField(meta, add, "minimized", "artifactId")
+	}
+	visitField(record, output, "message", "meta")
+	details := func(value any) {
+		visitField(value, output, "meta")
+		visitField(value, output, "xdev", "inner", "meta")
+		visitField(value, output, "jobs", "meta")
+		visitField(value, output, "toolCommands", "inner", "meta")
+	}
+	visitField(record, details, "message", "details")
+	visitField(record, details, "details")
+	visitField(record, details, "data", "result", "details")
+	return numbers
+}
+
+// A report on background jobs can name an output in the text alone.
+func reportNumbers(record any) []string {
+	var numbers []string
+	collect := func(value any) {
+		text, _ := value.(string)
+		for _, match := range reportPattern.FindAllStringSubmatch(text, -1) {
+			numbers = append(numbers, match[1])
+		}
+	}
+	object, _ := record.(map[string]any)
+	message, _ := object["message"].(map[string]any)
+	report := object
+	if message["role"] == "toolResult" && message["toolName"] == "wait" {
+		report = message
+	} else if object["type"] != "custom_message" || object["customType"] != "async-result" {
+		return numbers
+	}
+	visitField(report, collect, "content")
+	visitField(report, collect, "content", "text")
+	return numbers
+}
+
+// A field path can cross arrays of jobs or tool commands.
+func visitField(value any, visit func(any), keys ...string) {
+	if items, ok := value.([]any); ok {
+		for _, item := range items {
+			visitField(item, visit, keys...)
+		}
+		return
+	}
+	if len(keys) == 0 {
+		visit(value)
+	} else if object, ok := value.(map[string]any); ok {
+		visitField(object[keys[0]], visit, keys[1:]...)
+	}
 }
 
 func walkStrings(value any, visit func(string) error) error {
@@ -267,21 +385,20 @@ func (state *readState) acquireExternal(reference, relative, kind, mediaType, ex
 }
 
 func (state *readState) limitations(data []byte) ([]sessionio.SourceLimitation, error) {
-	if !mayRefer(data) && !bytes.Contains(data, []byte(truncationNotice)) {
+	if !mayRefer(data) && !bytes.Contains(data, []byte("local:")) && !bytes.Contains(data, []byte(truncationNotice)) {
 		return nil, nil
+	}
+	record, err := decodeRecord(data)
+	if err != nil {
+		return nil, err
 	}
 	var limitations []sessionio.SourceLimitation
 	seen := map[string]bool{}
-	err := walkRecord(data, func(text string) error {
-		if strings.Contains(text, truncationNotice) && !seen["truncated"] {
-			seen["truncated"] = true
-			limitations = append(limitations, sessionio.SourceLimitation{Kind: sessionio.LimitationKindUpstreamTruncation, Detail: "OMP truncated content before persistence"})
+	named := map[string]bool{}
+	limit := func(refs []nativeReference) {
+		if len(refs) == 0 {
+			return
 		}
-		refs, err := nativeReferences(text)
-		if err != nil {
-			return err
-		}
-		named := make(map[string]bool, len(refs))
 		for _, ref := range refs {
 			named[ref.text] = true
 		}
@@ -300,8 +417,20 @@ func (state *readState) limitations(data []byte) ([]sessionio.SourceLimitation, 
 			}
 			limitations = append(limitations, sessionio.SourceLimitation{Kind: kind, Detail: native})
 		}
+	}
+	err = walkStrings(record, func(text string) error {
+		if strings.Contains(text, truncationNotice) && !seen["truncated"] {
+			seen["truncated"] = true
+			limitations = append(limitations, sessionio.SourceLimitation{Kind: sessionio.LimitationKindUpstreamTruncation, Detail: "OMP truncated content before persistence"})
+		}
+		refs, err := nativeReferences(text)
+		if err != nil {
+			return err
+		}
+		limit(refs)
 		return nil
 	})
+	limit(spilledOutputs(record, named))
 	return limitations, err
 }
 
